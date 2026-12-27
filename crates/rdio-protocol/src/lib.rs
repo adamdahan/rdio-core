@@ -48,6 +48,17 @@ pub enum MessageKind {
     PageEvent,
     /// Touch ID / Face ID owner-signed scoped agent delegation grant (`DelegationGrant`).
     GrantEvent,
+    /// Lightweight E2EE emoji reaction toggle targeting an existing `seq_id`.
+    Reaction,
+}
+
+/// E2EE emoji reaction payload targeting a specific message `seq_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReaction {
+    pub target_seq_id: i64,
+    pub emoji: String,
+    #[serde(default)]
+    pub remove: bool,
 }
 
 /// Kanban column status for a channel or workspace task.
@@ -269,6 +280,18 @@ pub struct PlaintextMessagePayload {
     /// Optional Touch ID–signed scoped agent delegation grant (`MessageKind::GrantEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<DelegationGrant>,
+    /// Optional numeric sequence ID of the message being replied to (for threaded quote jumps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_seq_id: Option<i64>,
+    /// Optional author nick of the replied-to message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_author: Option<String>,
+    /// Optional short text snippet of the replied-to message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    /// Optional E2EE emoji reaction toggle (`MessageKind::Reaction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<MessageReaction>,
 }
 
 impl PlaintextMessagePayload {
@@ -296,6 +319,10 @@ impl PlaintextMessagePayload {
             owner_attestation: None,
             thought: None,
             grant: None,
+            reply_to_seq_id: None,
+            reply_author: None,
+            reply_preview: None,
+            reaction: None,
         }
     }
 }
