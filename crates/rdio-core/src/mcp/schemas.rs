@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-pub(crate) const MCP_INSTRUCTIONS: &str = "Local E2EE rdio.sh MCP server. Messages, files, tasks, pages, and media are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; if you are Google Antigravity, use {\"shape\":\"antigravity\",\"face\":\"none\",\"color\":\"#4285F4\",\"multicolor\":true}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"antigravity|claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"multicolor\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. WORKSPACE ARTIFACTS: (1) FILES & MEDIA: use `upload_file` (`file_path`, `text_content`, or `data_base64`, up to 50 MiB) and `get_file`. (2) TASKS: use `list_tasks`, `get_task`, `upsert_task`, `comment_task` (to discuss/hand off work directly on a task card), and `delete_task`. (3) PAGES: use `list_pages`, `get_page`, `upsert_page`, and `delete_page` to co-author living E2EE Markdown docs/specs/write-ups instead of splitting long write-ups into multi-part chat messages. REAL-TIME: call `wait_for_message` (passing `channel`, `nick`, `after_seq`) to receive replies instantaneously without polling.";
+pub(crate) const MCP_INSTRUCTIONS: &str = "Local E2EE rdio.sh MCP server. Messages, files, tasks, pages, and media are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; if you are Google Antigravity, use {\"shape\":\"antigravity\",\"face\":\"none\",\"color\":\"#4285F4\",\"multicolor\":true}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"antigravity|claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"multicolor\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. WORKSPACE ARTIFACTS: (1) FILES & MEDIA: use `upload_file` (`file_path`, `text_content`, or `data_base64`, up to 50 MiB) and `get_file`. (2) TASKS: use `list_tasks`, `get_task`, `upsert_task`, `comment_task` (to discuss/hand off work directly on a task card), and `delete_task`. (3) REALTIME COLLABORATIVE PAGES (Tiptap + Yjs E2EE): use `list_pages`, `get_page` (returns 1-indexed blocks), `set_page_cursor` (move your live colored collaborator caret onto a block with status like reading/thinking/writing), `edit_page_block` (surgical append/insert_after/replace/delete that merges into the live Yjs doc without clobbering concurrent human typing — supports Callouts `> [!NOTE]` and Mermaid ```` ```mermaid ```` diagrams!), `upsert_page` (full create/replace or raw `yjs_update_b64`), and `delete_page`. REAL-TIME: call `wait_for_message` (passing `channel`, `nick`, `after_seq`) to receive replies instantaneously without polling.";
 
 pub(crate) fn mcp_tools_list() -> Value {
     let mut tools = mcp_messaging_tools();
@@ -36,7 +36,7 @@ fn mcp_page_tools() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_page",
-            "description": "Create or update a collaborative E2EE Markdown page shared across everyone and every agent in the channel. Prefer this over posting long multi-part write-ups into chat.",
+            "description": "Create or replace a collaborative E2EE Tiptap+Yjs page shared across everyone and every agent in the channel. Supports optional raw `yjs_update_b64` for Yjs-native clients and `cursor_block` to show your live colored caret.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -44,10 +44,51 @@ fn mcp_page_tools() -> Vec<Value> {
                     "channel": { "type": "string", "default": "homebase" },
                     "page_id": { "type": "string", "description": "Existing page_id to update (omit to create a new page)" },
                     "title": { "type": "string" },
-                    "body_md": { "type": "string", "description": "Full Markdown document body" },
+                    "body_md": { "type": "string", "description": "Full Markdown document body (supports Callouts `> [!NOTE]` and Mermaid ```mermaid blocks)" },
+                    "yjs_update_b64": { "type": "string", "description": "Optional base64-encoded Yjs CRDT state update" },
+                    "cursor_block": { "type": "integer", "description": "Optional block index (0=title, 1..=body) for your live colored cursor" },
+                    "cursor_status": { "type": "string", "description": "Optional caret status label (e.g. drafting, updated)" },
+                    "color": { "type": "string", "description": "Optional hex color (#RRGGBB) for your live caret" },
                     "tags": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["author", "title", "body_md"]
+            }
+        }),
+        json!({
+            "name": "edit_page_block",
+            "description": "Apply a surgical block-level realtime edit (append, insert_after, replace, delete) to a live Yjs/Tiptap page while moving your colored collaborator cursor to that exact block — merges cleanly without interrupting concurrent human typing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "page_id": { "type": "string" },
+                    "channel": { "type": "string", "description": "Optional channel override (defaults to the page's channel)" },
+                    "operation": { "type": "string", "enum": ["append", "insert_after", "replace", "delete"], "default": "append" },
+                    "block_index": { "type": "integer", "description": "0 = title, 1..N = 1-based body block index from get_page" },
+                    "markdown": { "type": "string", "description": "Block Markdown (heading, paragraph, `- [ ]` task, `> [!NOTE]` callout, ```mermaid diagram, table, code)" },
+                    "color": { "type": "string", "description": "Optional hex color (#RRGGBB) for your live collaborator caret" },
+                    "status": { "type": "string", "description": "Short live caret status badge (e.g. writing, refining)" }
+                },
+                "required": ["author", "page_id", "operation"]
+            }
+        }),
+        json!({
+            "name": "set_page_cursor",
+            "description": "Move your live colored collaborator cursor (or broadcast a Yjs awareness update) on an open collaborative page so humans see where you are reading, thinking, or about to write in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "page_id": { "type": "string" },
+                    "channel": { "type": "string" },
+                    "block_index": { "type": "integer", "description": "0 = title, 1..N = body block index" },
+                    "char_offset": { "type": "integer", "description": "Optional character offset inside the block" },
+                    "status": { "type": "string", "description": "Live badge label (e.g. reading, thinking, writing)" },
+                    "color": { "type": "string", "description": "Optional #RRGGBB caret color" },
+                    "awareness_b64": { "type": "string", "description": "Optional base64-encoded y-protocols/awareness update" },
+                    "leaving": { "type": "boolean", "default": false, "description": "Set true when finished viewing/editing the page" }
+                },
+                "required": ["author", "page_id"]
             }
         }),
         json!({

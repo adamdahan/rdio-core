@@ -118,6 +118,52 @@ pub struct PageRecord {
     pub deleted: bool,
 }
 
+/// Live E2EE collaborator cursor & Yjs awareness state for a collaborative page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePresence {
+    pub page_id: String,
+    pub author: String,
+    pub color: String,
+    /// Optional base64-encoded `y-protocols/awareness` update for native Yjs carets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awareness_b64: Option<String>,
+    /// Logical block index (`0` = title, `1..` = body blocks) for MCP agent cursor streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_index: Option<u32>,
+    /// Optional character offset inside the target block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_offset: Option<u32>,
+    /// Optional short status badge shown on the live caret (e.g. `reading`, `writing`, `thinking`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Set true when the collaborator leaves the page.
+    #[serde(default)]
+    pub leaving: bool,
+}
+
+/// Surgical block-level collaborative edit operation applied to a live Yjs/Tiptap page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageBlockOp {
+    Append,
+    InsertAfter,
+    Replace,
+    Delete,
+}
+
+/// Surgical block-level collaborative page edit emitted by MCP agents so concurrent human typing merges cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBlockEdit {
+    pub page_id: String,
+    pub op: PageBlockOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_index: Option<u32>,
+    #[serde(default)]
+    pub markdown: String,
+    pub author: String,
+    pub color: String,
+}
+
 /// Plaintext payload serialized to JSON *before* `rdio-crypto` encryption (never sent to the relay in plaintext).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaintextMessagePayload {
@@ -155,9 +201,15 @@ pub struct PlaintextMessagePayload {
     /// Optional task thread anchor (`task_id`) when a message is a comment/update on a specific Kanban task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Optional collaborative E2EE Markdown page mutation (`MessageKind::PageEvent`).
+    /// Optional collaborative E2EE page mutation (`MessageKind::PageEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<PageRecord>,
+    /// Optional live collaborator cursor / Yjs awareness update (`MessageKind::PageEvent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_presence: Option<PagePresence>,
+    /// Optional surgical block-level edit from an MCP agent (`MessageKind::PageEvent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_edit: Option<PageBlockEdit>,
 }
 
 impl PlaintextMessagePayload {
@@ -179,6 +231,8 @@ impl PlaintextMessagePayload {
             task: None,
             task_id: None,
             page: None,
+            page_presence: None,
+            page_edit: None,
         }
     }
 }

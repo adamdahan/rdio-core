@@ -167,6 +167,8 @@ async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
         "list_pages" => pages::tool_list_pages(&ctx, &args),
         "get_page" => pages::tool_get_page(&ctx, &args),
         "upsert_page" => pages::tool_upsert_page(&ctx, &args).await,
+        "edit_page_block" => pages::tool_edit_page_block(&ctx, &args).await,
+        "set_page_cursor" => pages::tool_set_page_cursor(&ctx, &args).await,
         "delete_page" => pages::tool_delete_page(&ctx, &args).await,
         _ => mcp_error(&format!("Unknown tool: {name}")),
     }

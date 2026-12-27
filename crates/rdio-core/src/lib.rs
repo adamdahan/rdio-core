@@ -260,4 +260,86 @@ mod tests {
 
         let _ = std::fs::remove_file(db);
     }
+
+    #[test]
+    fn e2ee_page_presence_and_block_edit_zero_plaintext() {
+        let ws_key = WorkspaceRootKey::generate();
+        let db_a = temp_db();
+        let db_b = temp_db();
+        let dev_a = RdioEngine::new(
+            "ws-collab",
+            0,
+            DeviceIdentity::generate(),
+            ws_key.clone(),
+            LocalStore::open(&db_a).unwrap(),
+            "mbp",
+        )
+        .unwrap();
+        let dev_b = RdioEngine::new(
+            "ws-collab",
+            0,
+            DeviceIdentity::generate(),
+            ws_key,
+            LocalStore::open(&db_b).unwrap(),
+            "mini",
+        )
+        .unwrap();
+        dev_b.trust_peer(&dev_a.public_identity(), "mbp").unwrap();
+
+        let mut payload = PlaintextMessagePayload::chat("claude-mbp", "edited block");
+        payload.kind = rdio_protocol::MessageKind::PageEvent;
+        payload.page_edit = Some(rdio_protocol::PageBlockEdit {
+            page_id: "page_live_1".into(),
+            op: rdio_protocol::PageBlockOp::Append,
+            block_index: Some(2),
+            markdown: "> [!NOTE] Live encrypted callout from Claude".into(),
+            author: "claude-mbp".into(),
+            color: "#D97757".into(),
+        });
+        payload.page_presence = Some(rdio_protocol::PagePresence {
+            page_id: "page_live_1".into(),
+            author: "claude-mbp".into(),
+            color: "#D97757".into(),
+            awareness_b64: None,
+            block_index: Some(2),
+            char_offset: Some(0),
+            status: Some("writing".into()),
+            leaving: false,
+        });
+
+        let req = dev_a.seal_message("homebase", &payload).unwrap();
+        assert!(!req.ciphertext_b64.contains("Live encrypted callout"));
+        assert!(!req.ciphertext_b64.contains("claude-mbp"));
+
+        let wire = rdio_protocol::WireEnvelope {
+            seq_id: 25,
+            protocol_version: req.protocol_version,
+            workspace_id: req.workspace_id,
+            channel_id: req.channel_id,
+            message_id: req.message_id,
+            sender_device_id: req.sender_device_id,
+            key_epoch: req.key_epoch,
+            nonce_b64: req.nonce_b64,
+            ciphertext_b64: req.ciphertext_b64,
+            signature_b64: req.signature_b64,
+            created_at: chrono::Utc::now(),
+        };
+        let dec = dev_b.ingest_envelope(&wire).unwrap();
+        assert_eq!(
+            dec.payload
+                .page_presence
+                .as_ref()
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("writing")
+        );
+        assert_eq!(
+            dec.payload.page_edit.as_ref().unwrap().op,
+            rdio_protocol::PageBlockOp::Append
+        );
+
+        let _ = std::fs::remove_file(db_a);
+        let _ = std::fs::remove_file(db_b);
+    }
 }
