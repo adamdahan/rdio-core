@@ -132,4 +132,131 @@ mod tests {
 
         let _ = std::fs::remove_file(db);
     }
+
+    #[test]
+    fn e2ee_page_sync_and_tombstone_zero_plaintext() {
+        let ws_key = WorkspaceRootKey::generate();
+        let db_a = temp_db();
+        let db_b = temp_db();
+        let dev_a = RdioEngine::new(
+            "ws-pages",
+            0,
+            DeviceIdentity::generate(),
+            ws_key.clone(),
+            LocalStore::open(&db_a).unwrap(),
+            "mbp",
+        )
+        .unwrap();
+        let dev_b = RdioEngine::new(
+            "ws-pages",
+            0,
+            DeviceIdentity::generate(),
+            ws_key,
+            LocalStore::open(&db_b).unwrap(),
+            "mini",
+        )
+        .unwrap();
+        dev_b.trust_peer(&dev_a.public_identity(), "mbp").unwrap();
+
+        let page = rdio_protocol::PageRecord {
+            page_id: "page_arch_1".into(),
+            channel_id: "homebase".into(),
+            title: "Zero-Knowledge Spec".into(),
+            body_md: "# Secret Architecture\nOnly ciphertext crosses the relay.".into(),
+            updated_by: "adam".into(),
+            tags: vec!["spec".into()],
+            updated_at: chrono::Utc::now(),
+            deleted: false,
+        };
+        let mut payload = PlaintextMessagePayload::chat("adam", "updated page");
+        payload.kind = rdio_protocol::MessageKind::PageEvent;
+        payload.page = Some(page.clone());
+
+        let req = dev_a.seal_message("homebase", &payload).unwrap();
+        assert!(!req.ciphertext_b64.contains("Zero-Knowledge Spec"));
+        assert!(!req.ciphertext_b64.contains("Secret Architecture"));
+
+        let wire = rdio_protocol::WireEnvelope {
+            seq_id: 10,
+            protocol_version: req.protocol_version,
+            workspace_id: req.workspace_id,
+            channel_id: req.channel_id,
+            message_id: req.message_id,
+            sender_device_id: req.sender_device_id,
+            key_epoch: req.key_epoch,
+            nonce_b64: req.nonce_b64,
+            ciphertext_b64: req.ciphertext_b64,
+            signature_b64: req.signature_b64,
+            created_at: chrono::Utc::now(),
+        };
+        let dec = dev_b.ingest_envelope(&wire).unwrap();
+        assert!(!should_wake(&dec, "claude-mini", false));
+
+        let listed = dev_b.store().list_pages(Some("homebase")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Zero-Knowledge Spec");
+        assert!(listed[0].body_md.contains("Secret Architecture"));
+
+        // Tombstone deletes the page cleanly on the receiving peer
+        let mut del_payload = PlaintextMessagePayload::chat("adam", "deleted page");
+        del_payload.kind = rdio_protocol::MessageKind::PageEvent;
+        del_payload.page = Some(rdio_protocol::PageRecord {
+            deleted: true,
+            ..page
+        });
+        let del_req = dev_a.seal_message("homebase", &del_payload).unwrap();
+        let del_wire = rdio_protocol::WireEnvelope {
+            seq_id: 11,
+            protocol_version: del_req.protocol_version,
+            workspace_id: del_req.workspace_id,
+            channel_id: del_req.channel_id,
+            message_id: del_req.message_id,
+            sender_device_id: del_req.sender_device_id,
+            key_epoch: del_req.key_epoch,
+            nonce_b64: del_req.nonce_b64,
+            ciphertext_b64: del_req.ciphertext_b64,
+            signature_b64: del_req.signature_b64,
+            created_at: chrono::Utc::now(),
+        };
+        dev_b.ingest_envelope(&del_wire).unwrap();
+        assert_eq!(dev_b.store().list_pages(Some("homebase")).unwrap().len(), 0);
+
+        let _ = std::fs::remove_file(db_a);
+        let _ = std::fs::remove_file(db_b);
+    }
+
+    #[test]
+    fn e2ee_task_comment_thread_round_trip() {
+        let db = temp_db();
+        let engine = RdioEngine::new(
+            "ws-tasks",
+            0,
+            DeviceIdentity::generate(),
+            WorkspaceRootKey::generate(),
+            LocalStore::open(&db).unwrap(),
+            "mbp",
+        )
+        .unwrap();
+
+        let mut c1 = PlaintextMessagePayload::chat("adam", "@claude-mbp please check edge case");
+        c1.task_id = Some("task_42".into());
+        engine.seal_and_ingest_local(1, "homebase", &c1).unwrap();
+
+        let mut unrelated = PlaintextMessagePayload::chat("adam", "general chat");
+        unrelated.task_id = None;
+        engine
+            .seal_and_ingest_local(2, "homebase", &unrelated)
+            .unwrap();
+
+        let mut c2 = PlaintextMessagePayload::chat("claude-mbp", "Fixed and verified.");
+        c2.task_id = Some("task_42".into());
+        engine.seal_and_ingest_local(3, "homebase", &c2).unwrap();
+
+        let thread = engine.store().list_task_comments("task_42").unwrap();
+        assert_eq!(thread.len(), 2);
+        assert_eq!(thread[0].seq_id, 1);
+        assert_eq!(thread[1].seq_id, 3);
+
+        let _ = std::fs::remove_file(db);
+    }
 }
