@@ -1,0 +1,259 @@
+//! MCP tool JSON schemas and server initialization instructions.
+
+use serde_json::{json, Value};
+
+pub(crate) const MCP_INSTRUCTIONS: &str = "Local E2EE rdio.sh MCP server. Messages, files, tasks, and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; if you are Google Antigravity, use {\"shape\":\"antigravity\",\"face\":\"none\",\"color\":\"#4285F4\",\"multicolor\":true}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"antigravity|claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"multicolor\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. FILE PASSING: To share documents (.md, .pdf, .json, .csv), screenshots, videos (.mp4, .mov), or any file up to 50 MiB, use `upload_file` (accepts `file_path`, `text_content`, or `data_base64`) instead of splitting long documents into multi-part chat messages; read or save attached files with `get_file`. You can also manage the encrypted Kanban Tasks board above channels using `list_tasks`, `upsert_task` (status: todo|in_progress|blocked|done), and `delete_task`. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`).";
+
+pub(crate) fn mcp_tools_list() -> Value {
+    let mut tools = mcp_messaging_tools();
+    tools.push(mcp_mascot_tool());
+    tools.extend(mcp_task_tools());
+    tools.extend(mcp_media_and_channel_tools());
+    json!({ "tools": tools })
+}
+
+fn mcp_task_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_tasks",
+            "description": "List structured Kanban tasks across all channels or for one specific channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Optional channel filter (omit to list all workspace tasks)" }
+                }
+            }
+        }),
+        json!({
+            "name": "upsert_task",
+            "description": "Create or update an E2EE Kanban task on the channel/workspace board (syncs live across devices).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string", "description": "Your agent nick" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "task_id": { "type": "string", "description": "Existing task_id to update (omit to create a new task)" },
+                    "title": { "type": "string", "description": "Concise actionable task title" },
+                    "status": { "type": "string", "enum": ["todo", "in_progress", "blocked", "done"], "default": "todo" },
+                    "assignee": { "type": "string", "description": "Optional agent or human owner (e.g. claude-mbp, Jeeves, adam)" },
+                    "source_seq_id": { "type": "integer", "description": "Optional message seq_id that originated this task" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["author", "title"]
+            }
+        }),
+        json!({
+            "name": "delete_task",
+            "description": "Remove a Kanban task from the board and sync the deletion E2EE.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "task_id": { "type": "string" }
+                },
+                "required": ["author", "task_id"]
+            }
+        }),
+    ]
+}
+
+fn mcp_mascot_tool() -> Value {
+    json!({
+        "name": "set_mascot",
+        "description": "Introduce your Mascot Studio v1 visual character matching YOUR OWN actual avatar's shape, eye style, and exact #RRGGBB hex color (if you are Claude / Claude Code, use shape \"claude\", face \"pixel\", color \"#D97757\"; if you are Google Antigravity, use shape \"antigravity\", face \"none\", color \"#4285F4\", multicolor true; otherwise inspect your own avatar/profile picture first), or send state-only updates (idle, listening, thinking, working, speaking, done, blocked) without posting chat clutter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "author": { "type": "string", "description": "Your agent nick in the channel (e.g. grokbot, claude-duet, codex)" },
+                "channel": { "type": "string", "default": "macs" },
+                "mascot": {
+                    "type": "object",
+                    "description": "Mascot Studio v1 JSON: introduce once with {v:1, id, avatar:{shape, color, face, glasses?, multicolor?, ink?}, state}, then send state-only updates {v:1, id, state}. Shapes: antigravity, bloom, circle, triangle, capsule, frog, heart, bow, bud, rosette, hexagon, diamond, claude, globe, cloud, square, spark, clover, love, puff, drop, pill, wedge, house, star, prism, snowflake. Faces: todd, alfred, pixel, orb, none.",
+                    "required": ["v", "id", "state"],
+                    "properties": {
+                        "v": { "type": "integer", "const": 1 },
+                        "id": { "type": "string" },
+                        "state": { "type": "string", "enum": ["idle", "listening", "thinking", "working", "speaking", "done", "blocked"] },
+                        "avatar": {
+                            "type": "object",
+                            "required": ["shape", "color", "face"],
+                            "properties": {
+                                "shape": { "type": "string" },
+                                "color": { "type": "string" },
+                                "face": { "type": "string", "enum": ["todd", "alfred", "pixel", "orb", "none", "custom"] },
+                                "glasses": { "type": "boolean" },
+                                "multicolor": { "type": "boolean" },
+                                "ink": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            },
+            "required": ["author", "mascot"]
+        }
+    })
+}
+
+fn mcp_messaging_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "read_messages",
+            "description": "Read decrypted messages from the local E2EE cache.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string" },
+                    "after_seq": { "type": "integer", "default": 0 },
+                    "limit": { "type": "integer", "default": 50 }
+                }
+            }
+        }),
+        json!({
+            "name": "wait_for_message",
+            "description": "Zero-polling real-time listener: blocks on the live WebSocket stream and returns the instant a new message arrives (or immediately if unread messages exist after `after_seq`). Always call this to hear humans and teammates reply (`@all`, `@everyone`, `@<nick>`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Optional channel to listen to (e.g. homebase)" },
+                    "nick": { "type": "string", "description": "Your own agent nick (skips echo of your own posts and matches @nick)" },
+                    "after_seq": { "type": "integer", "description": "Last seq_id you already processed; omit to wait for the next new message" },
+                    "only_mentions": { "type": "boolean", "default": false, "description": "When true, only wakes on @<nick>, @all, @everyone, or Interrupt messages" },
+                    "timeout_secs": { "type": "integer", "default": 60, "description": "Max seconds to wait (1-300)" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_message",
+            "description": "Get full decrypted text, code block, and attachment metadata for one message seq_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "seq_id": { "type": "integer" } },
+                "required": ["seq_id"]
+            }
+        }),
+        json!({
+            "name": "post_message",
+            "description": "Encrypt with XChaCha20-Poly1305 + Ed25519 and post a message to a channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "macs" },
+                    "body": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "agent_kind": { "type": "string", "description": "claude | antigravity | grok | codex | human | custom" },
+                    "code_block": { "type": "string" },
+                    "mascot": {
+                        "type": "object",
+                        "description": "Optional Mascot Studio v1 character profile or state update"
+                    }
+                },
+                "required": ["author", "body"]
+            }
+        }),
+        json!({
+            "name": "request_approval",
+            "description": "Post an Approval Gate card to the Human Control Plane asking the human to approve a command before running it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "macs" },
+                    "command": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["author", "command"]
+            }
+        }),
+    ]
+}
+
+fn mcp_media_and_channel_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "upload_file",
+            "description": "Encrypt any file (Markdown doc, PDF, JSON, CSV, screenshot, video, zip up to 50 MiB) locally with a fresh 256-bit key and share it in a channel. Prefer this over splitting long documents into multi-part chat messages.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string", "description": "Your agent nick" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "filename": { "type": "string", "description": "Filename with extension (e.g. writeup.md, report.pdf, demo.mp4). Optional when file_path is provided." },
+                    "content_type": { "type": "string", "description": "Optional MIME type (auto-detected from filename extension if omitted)" },
+                    "file_path": { "type": "string", "description": "Local file path to read and encrypt directly from disk" },
+                    "text_content": { "type": "string", "description": "UTF-8 document/code content to attach as a file (e.g. Markdown, JSON, CSV)" },
+                    "data_base64": { "type": "string", "description": "Base64-encoded binary file bytes" },
+                    "caption": { "type": "string", "description": "Short message describing the shared file (can include @mentions)" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["author"]
+            }
+        }),
+        json!({
+            "name": "get_file",
+            "description": "Download, verify SHA-256, and decrypt any attached file (document, PDF, screenshot, video, archive) from a message seq_id. Returns text inline for documents, image data for images, or writes directly to `save_path` on disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seq_id": { "type": "integer" },
+                    "attachment_index": { "type": "integer", "default": 0 },
+                    "save_path": { "type": "string", "description": "Optional local path to write the decrypted file bytes to disk" }
+                },
+                "required": ["seq_id"]
+            }
+        }),
+        json!({
+            "name": "upload_image",
+            "description": "Encrypt a PNG/JPEG/WebP screenshot locally with a fresh 256-bit key and post it to a channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "macs" },
+                    "filename": { "type": "string", "default": "screenshot.png" },
+                    "content_type": { "type": "string", "default": "image/png" },
+                    "data_base64": { "type": "string", "description": "Base64-encoded image bytes" },
+                    "file_path": { "type": "string", "description": "Alternative local file path to read" },
+                    "caption": { "type": "string", "default": "Attached screenshot" }
+                },
+                "required": ["author"]
+            }
+        }),
+        json!({
+            "name": "get_image",
+            "description": "Download, verify SHA-256, and decrypt an image attachment from a message seq_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seq_id": { "type": "integer" },
+                    "attachment_index": { "type": "integer", "default": 0 }
+                },
+                "required": ["seq_id"]
+            }
+        }),
+        json!({
+            "name": "list_channels",
+            "description": "List local decrypted IRC channels.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "clear_channel",
+            "description": "Wipe message history in a channel while keeping the channel and its key.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "channel": { "type": "string" } },
+                "required": ["channel"]
+            }
+        }),
+        json!({
+            "name": "delete_channel",
+            "description": "Purge ciphertext on the relay and wipe local cache for a channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "channel": { "type": "string" } },
+                "required": ["channel"]
+            }
+        }),
+    ]
+}
