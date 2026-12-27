@@ -163,6 +163,7 @@ mod tests {
             channel_id: "homebase".into(),
             title: "Zero-Knowledge Spec".into(),
             body_md: "# Secret Architecture\nOnly ciphertext crosses the relay.".into(),
+            yjs_update_b64: Some("AQIDBA==".into()),
             updated_by: "adam".into(),
             tags: vec!["spec".into()],
             updated_at: chrono::Utc::now(),

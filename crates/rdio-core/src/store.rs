@@ -144,6 +144,7 @@ impl LocalStore {
                 channel_id TEXT NOT NULL,
                 title TEXT NOT NULL,
                 body_md TEXT NOT NULL,
+                yjs_update_b64 TEXT,
                 updated_by TEXT NOT NULL,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
@@ -152,6 +153,8 @@ impl LocalStore {
                 ON pages(channel_id, updated_at);
             ",
         )?;
+        // Seamless migration for existing SQLite databases created before CRDT sync.
+        let _ = conn.execute("ALTER TABLE pages ADD COLUMN yjs_update_b64 TEXT", []);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -443,18 +446,19 @@ impl LocalStore {
         Ok(out)
     }
 
-    /// Inserts or updates a collaborative E2EE Markdown page in the local SQLite store.
+    /// Inserts or updates a collaborative E2EE page in the local SQLite store.
     pub fn upsert_page(&self, page: &PageRecord) -> Result<(), StoreError> {
         let tags_json = serde_json::to_string(&page.tags)?;
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO pages (
-                page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                page_id, channel_id, title, body_md, yjs_update_b64, updated_by, tags_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(page_id) DO UPDATE SET
                 channel_id = excluded.channel_id,
                 title = excluded.title,
                 body_md = excluded.body_md,
+                yjs_update_b64 = excluded.yjs_update_b64,
                 updated_by = excluded.updated_by,
                 tags_json = excluded.tags_json,
                 updated_at = excluded.updated_at",
@@ -463,6 +467,7 @@ impl LocalStore {
                 page.channel_id,
                 page.title,
                 page.body_md,
+                page.yjs_update_b64,
                 page.updated_by,
                 tags_json,
                 page.updated_at.to_rfc3339()
@@ -482,7 +487,7 @@ impl LocalStore {
     pub fn get_page(&self, page_id: &str) -> Result<Option<PageRecord>, StoreError> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+            "SELECT page_id, channel_id, title, body_md, yjs_update_b64, updated_by, tags_json, updated_at
              FROM pages WHERE page_id = ?1",
             params![page_id],
             parse_page_row,
@@ -496,7 +501,7 @@ impl LocalStore {
         let conn = self.lock()?;
         if let Some(ch) = channel_id {
             let mut stmt = conn.prepare(
-                "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+                "SELECT page_id, channel_id, title, body_md, yjs_update_b64, updated_by, tags_json, updated_at
                  FROM pages WHERE channel_id = ?1
                  ORDER BY updated_at DESC",
             )?;
@@ -505,7 +510,7 @@ impl LocalStore {
                 .map_err(StoreError::from)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+                "SELECT page_id, channel_id, title, body_md, yjs_update_b64, updated_by, tags_json, updated_at
                  FROM pages
                  ORDER BY updated_at DESC",
             )?;
@@ -626,8 +631,8 @@ impl LocalStore {
 }
 
 fn parse_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageRecord> {
-    let tags_str: String = row.get(5)?;
-    let updated_str: String = row.get(6)?;
+    let tags_str: String = row.get(6)?;
+    let updated_str: String = row.get(7)?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
     let updated_at = DateTime::parse_from_rfc3339(&updated_str)
         .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc));
@@ -636,7 +641,8 @@ fn parse_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageRecord> {
         channel_id: row.get(1)?,
         title: row.get(2)?,
         body_md: row.get(3)?,
-        updated_by: row.get(4)?,
+        yjs_update_b64: row.get(4)?,
+        updated_by: row.get(5)?,
         tags,
         updated_at,
         deleted: false,

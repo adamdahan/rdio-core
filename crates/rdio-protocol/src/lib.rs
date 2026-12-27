@@ -99,7 +99,7 @@ pub struct TaskRecord {
     pub deleted: bool,
 }
 
-/// Collaborative Markdown page synchronized end-to-end encrypted inside `PlaintextMessagePayload`.
+/// Collaborative rich-text page synchronized end-to-end encrypted inside `PlaintextMessagePayload`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRecord {
     pub page_id: String,
@@ -107,6 +107,9 @@ pub struct PageRecord {
     pub title: String,
     #[serde(default)]
     pub body_md: String,
+    /// Optional base64-encoded Yjs CRDT state update (`Y.encodeStateAsUpdate`) for concurrent realtime editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yjs_update_b64: Option<String>,
     pub updated_by: String,
     #[serde(default)]
     pub tags: Vec<String>,
