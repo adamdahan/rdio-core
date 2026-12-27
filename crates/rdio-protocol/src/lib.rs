@@ -220,6 +220,9 @@ pub struct PlaintextMessagePayload {
     /// Optional collaborative E2EE page mutation (`MessageKind::PageEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<PageRecord>,
+    /// Optional page artifact anchor (`page_id`) when a chat reply links directly to a collaborative page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
     /// Optional live collaborator cursor / Yjs awareness update (`MessageKind::PageEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_presence: Option<PagePresence>,
@@ -250,6 +253,7 @@ impl PlaintextMessagePayload {
             task: None,
             task_id: None,
             page: None,
+            page_id: None,
             page_presence: None,
             page_edit: None,
             owner_attestation: None,

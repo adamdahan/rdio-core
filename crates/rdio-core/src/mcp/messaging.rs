@@ -166,6 +166,18 @@ pub(crate) async fn tool_post_message(ctx: &ToolContext<'_>, args: &Value) -> Va
         .get("code_block")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    payload.page_id = args
+        .get("page_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    payload.task_id = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     if let Some(mascot) = args.get("mascot").filter(|v| v.is_object()) {
         if let Some(st) = mascot.get("state").and_then(Value::as_str) {
             payload.state = Some(st.to_owned());
