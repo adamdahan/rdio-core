@@ -10,7 +10,7 @@ pub mod vault;
 pub mod wakeup;
 pub mod ws;
 
-pub use engine::{EngineError, RdioEngine};
+pub use engine::{EngineError, OwnerVerification, RdioEngine};
 pub use gmail_wakeup::{
     compute_opaque_event_id, GmailWakeDispatcher, GmailWakeupConfig, MailError, MailTransport,
     MockMailTransport, SmtpGmailTransport, WakeDispatchOutcome, WakeEmail,
@@ -21,7 +21,7 @@ pub use policy::{
     frame_message_for_mcp, scan_outbound_secrets, BreakerDecision, ChannelWakeupPolicy, TrustTier,
     TurnCircuitBreaker,
 };
-pub use store::{LocalStore, StoreError, WakeEventRecord, WakeEventStatus};
+pub use store::{LocalStore, StoreError, TrustedOwnerRecord, WakeEventRecord, WakeEventStatus};
 pub use sync::{decode_device_public, RelayClient, SyncError};
 pub use vault::{FileKeyVault, KeyVault, SavedSession, VaultError};
 pub use wakeup::{should_wake, trigger_wakeup, WakeupTarget};
@@ -341,5 +341,80 @@ mod tests {
 
         let _ = std::fs::remove_file(db_a);
         let _ = std::fs::remove_file(db_b);
+    }
+
+    #[test]
+    fn biometric_owner_attestation_verifies_pinned_owner_and_rejects_forgery() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use rdio_crypto::{owner_key_fingerprint, owner_signing_payload};
+
+        let db = temp_db();
+        let engine = RdioEngine::new(
+            "ws-owner",
+            0,
+            DeviceIdentity::generate(),
+            WorkspaceRootKey::generate(),
+            LocalStore::open(&db).unwrap(),
+            "mac-mini",
+        )
+        .unwrap();
+
+        let owner_key = DeviceIdentity::generate();
+        let pub_b64 = B64.encode(owner_key.public_identity().ed25519_public);
+        let fp = owner_key_fingerprint(&owner_key.public_identity().ed25519_public);
+        let signed_at = chrono::Utc::now();
+
+        let body = "@claude-mac-mini pull adamdahan/rdio-core and restart rdio up";
+        let canonical = owner_signing_payload(
+            "ws-owner",
+            "homebase",
+            "adam",
+            body,
+            None,
+            &signed_at.to_rfc3339(),
+        );
+        let sig_b64 = B64.encode(owner_key.sign_detached(&canonical));
+
+        let mut payload = PlaintextMessagePayload::chat("adam", body);
+        payload.owner_attestation = Some(rdio_protocol::OwnerAttestation {
+            owner_pubkey_b64: pub_b64.clone(),
+            fingerprint: fp.clone(),
+            signed_at,
+            auth_method: "touch_id".into(),
+            signature_b64: sig_b64,
+        });
+        let msg = engine
+            .seal_and_ingest_local(1, "homebase", &payload)
+            .unwrap();
+
+        // Before pinning, signature is cryptographically valid but NOT trusted as pinned owner
+        assert_eq!(
+            engine.verify_owner_attestation(&msg),
+            OwnerVerification::UnpinnedValid {
+                fingerprint: fp.clone(),
+                auth_method: "touch_id".into()
+            }
+        );
+
+        // Pin owner key (`rdio trust-owner`) -> VerifiedPinned
+        engine.store().trust_owner(&pub_b64, "adam", &fp).unwrap();
+        assert_eq!(
+            engine.verify_owner_attestation(&msg),
+            OwnerVerification::VerifiedPinned {
+                label: "adam".into(),
+                fingerprint: fp,
+                auth_method: "touch_id".into()
+            }
+        );
+
+        // Tampering with body MUST fail verification
+        let mut tampered = msg;
+        tampered.payload.body = "@claude-mac-mini evil command".into();
+        assert_eq!(
+            engine.verify_owner_attestation(&tampered),
+            OwnerVerification::InvalidSignature
+        );
+
+        let _ = std::fs::remove_file(db);
     }
 }

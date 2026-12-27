@@ -42,6 +42,15 @@ impl WakeEventStatus {
     }
 }
 
+/// A human owner's Ed25519 public key pinned out-of-band on an agent host (`rdio trust-owner`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedOwnerRecord {
+    pub owner_pubkey_b64: String,
+    pub label: String,
+    pub fingerprint: String,
+    pub trusted_at: DateTime<Utc>,
+}
+
 /// Persisted wakeup journal entry used for deduplication and restart recovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeEventRecord {
@@ -151,6 +160,13 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_pages_channel_updated
                 ON pages(channel_id, updated_at);
+
+            CREATE TABLE IF NOT EXISTS trusted_owners (
+                owner_pubkey_b64 TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                trusted_at TEXT NOT NULL
+            );
             ",
         )?;
         // Seamless migration for existing SQLite databases created before CRDT sync.
@@ -551,6 +567,75 @@ impl LocalStore {
         }
     }
 
+    /// Pins a verified human owner's Ed25519 public key (`rdio trust-owner`).
+    pub fn trust_owner(
+        &self,
+        owner_pubkey_b64: &str,
+        label: &str,
+        fingerprint: &str,
+    ) -> Result<TrustedOwnerRecord, StoreError> {
+        let now = Utc::now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO trusted_owners (owner_pubkey_b64, label, fingerprint, trusted_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(owner_pubkey_b64) DO UPDATE SET
+                label = excluded.label,
+                fingerprint = excluded.fingerprint,
+                trusted_at = excluded.trusted_at",
+            params![
+                owner_pubkey_b64.trim(),
+                label.trim(),
+                fingerprint,
+                now.to_rfc3339()
+            ],
+        )?;
+        Ok(TrustedOwnerRecord {
+            owner_pubkey_b64: owner_pubkey_b64.trim().to_owned(),
+            label: label.trim().to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            trusted_at: now,
+        })
+    }
+
+    /// Removes a pinned owner public key by exact base64 key or fingerprint.
+    pub fn revoke_owner(&self, key_or_fp: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM trusted_owners WHERE owner_pubkey_b64 = ?1 OR fingerprint = ?1",
+            params![key_or_fp.trim()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Looks up a pinned human owner by base64 Ed25519 public key.
+    pub fn find_trusted_owner(
+        &self,
+        owner_pubkey_b64: &str,
+    ) -> Result<Option<TrustedOwnerRecord>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT owner_pubkey_b64, label, fingerprint, trusted_at
+             FROM trusted_owners WHERE owner_pubkey_b64 = ?1",
+            params![owner_pubkey_b64.trim()],
+            parse_trusted_owner_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Lists all pinned human owner keys on this machine.
+    pub fn list_trusted_owners(&self) -> Result<Vec<TrustedOwnerRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT owner_pubkey_b64, label, fingerprint, trusted_at
+             FROM trusted_owners ORDER BY trusted_at DESC",
+        )?;
+        let rows = stmt.query_map([], parse_trusted_owner_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Removes a single decrypted message from the local cache.
     pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
@@ -659,6 +744,18 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
+}
+
+fn parse_trusted_owner_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedOwnerRecord> {
+    let ts: String = row.get(3)?;
+    let trusted_at =
+        DateTime::parse_from_rfc3339(&ts).map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc));
+    Ok(TrustedOwnerRecord {
+        owner_pubkey_b64: row.get(0)?,
+        label: row.get(1)?,
+        fingerprint: row.get(2)?,
+        trusted_at,
+    })
 }
 
 fn parse_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageRecord> {

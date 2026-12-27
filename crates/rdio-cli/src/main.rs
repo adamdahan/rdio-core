@@ -18,7 +18,10 @@ use rdio_core::{
     WakeDispatchOutcome, WakeupTarget, WsRelayClient, DEFAULT_GMAIL_PASSWORD_ENV,
     DEFAULT_WAKE_SUBJECT,
 };
-use rdio_crypto::{compute_safety_number, ChannelKeyGrant, WorkspaceRootKey};
+use rdio_crypto::{
+    compute_safety_number, decode_owner_pubkey, owner_key_fingerprint, ChannelKeyGrant,
+    WorkspaceRootKey,
+};
 use rdio_protocol::{AcceptChannelInviteRequest, CreateChannelInviteRequest, RelayChannelKeyGrant};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -101,6 +104,17 @@ enum Commands {
         #[arg(long)]
         gmail_config: PathBuf,
     },
+    /// Pin a human owner's Touch ID / Face ID Ed25519 public key so this agent can cryptographically verify owner commands.
+    TrustOwner {
+        /// Base64-encoded 32-byte Ed25519 owner public key copied from the owner's rdio app.
+        owner_pubkey_b64: String,
+        #[arg(long, default_value = "owner")]
+        label: String,
+    },
+    /// List pinned human owner public keys trusted by this agent.
+    ListOwners,
+    /// Revoke a previously pinned human owner public key (by base64 key or `owner-...` fingerprint).
+    RevokeOwner { key_or_fingerprint: String },
     /// Run the live E2EE WebSocket daemon + localhost MCP server + optional tmux/Claude/Gmail wakeup.
     Up {
         /// Localhost-only bind address for the MCP server (must be loopback, e.g. `127.0.0.1:4190`).
@@ -194,6 +208,14 @@ async fn main() -> anyhow::Result<()> {
             event_id,
             gmail_config,
         } => cmd_approve_wake(&cli.data_dir, &event_id, &gmail_config).await,
+        Commands::TrustOwner {
+            owner_pubkey_b64,
+            label,
+        } => cmd_trust_owner(&cli.data_dir, &owner_pubkey_b64, &label),
+        Commands::ListOwners => cmd_list_owners(&cli.data_dir),
+        Commands::RevokeOwner { key_or_fingerprint } => {
+            cmd_revoke_owner(&cli.data_dir, &key_or_fingerprint)
+        }
         Commands::Up {
             mcp_addr,
             mcp_port,
@@ -235,6 +257,50 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
     }
+}
+
+fn cmd_trust_owner(
+    data_dir: &std::path::Path,
+    owner_pubkey_b64: &str,
+    label: &str,
+) -> anyhow::Result<()> {
+    let pub_bytes = decode_owner_pubkey(owner_pubkey_b64)
+        .context("invalid base64 32-byte Ed25519 owner public key")?;
+    let fp = owner_key_fingerprint(&pub_bytes);
+    let store = LocalStore::open(&data_dir.join("local.db"))?;
+    let rec = store.trust_owner(owner_pubkey_b64, label, &fp)?;
+    println!("Pinned trusted human owner '{}'", rec.label);
+    println!("fingerprint: {}", rec.fingerprint);
+    println!("pubkey:      {}", rec.owner_pubkey_b64);
+    println!(
+        "Messages signed with Touch ID / Face ID by this key will now verify as [VERIFIED OWNER]."
+    );
+    Ok(())
+}
+
+fn cmd_list_owners(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    let store = LocalStore::open(&data_dir.join("local.db"))?;
+    let owners = store.list_trusted_owners()?;
+    if owners.is_empty() {
+        println!(
+            "No trusted owner keys pinned yet. Run `rdio trust-owner <pubkey> --label <name>`."
+        );
+    } else {
+        for o in owners {
+            println!("{}  {}  {}", o.fingerprint, o.label, o.owner_pubkey_b64);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_revoke_owner(data_dir: &std::path::Path, key_or_fingerprint: &str) -> anyhow::Result<()> {
+    let store = LocalStore::open(&data_dir.join("local.db"))?;
+    if store.revoke_owner(key_or_fingerprint)? {
+        println!("Revoked trusted owner '{key_or_fingerprint}'.");
+    } else {
+        println!("No matching trusted owner found for '{key_or_fingerprint}'.");
+    }
+    Ok(())
 }
 
 async fn cmd_signup(

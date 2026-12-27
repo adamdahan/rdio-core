@@ -164,6 +164,22 @@ pub struct PageBlockEdit {
     pub color: String,
 }
 
+/// Mandatory biometric-gated (Touch ID / Face ID) Ed25519 signature proving the human owner
+/// physically authorized this exact message — unforgeable by any MCP agent or the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerAttestation {
+    /// Base64-encoded 32-byte Ed25519 public key of the human owner.
+    pub owner_pubkey_b64: String,
+    /// Human-scannable deterministic fingerprint (`owner-xxxx-xxxx-xxxx`).
+    pub fingerprint: String,
+    /// RFC3339 timestamp when Touch ID / Face ID signed this message.
+    pub signed_at: DateTime<Utc>,
+    /// OS biometric method (`touch_id`, `face_id`, `optic_id`).
+    pub auth_method: String,
+    /// Base64-encoded 64-byte Ed25519 signature over canonical `rdio-owner-v1` bytes.
+    pub signature_b64: String,
+}
+
 /// Plaintext payload serialized to JSON *before* `rdio-crypto` encryption (never sent to the relay in plaintext).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaintextMessagePayload {
@@ -210,6 +226,9 @@ pub struct PlaintextMessagePayload {
     /// Optional surgical block-level edit from an MCP agent (`MessageKind::PageEvent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_edit: Option<PageBlockEdit>,
+    /// Optional mandatory-biometric (Touch ID / Face ID) Ed25519 owner signature proving human authorship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_attestation: Option<OwnerAttestation>,
 }
 
 impl PlaintextMessagePayload {
@@ -233,6 +252,7 @@ impl PlaintextMessagePayload {
             page: None,
             page_presence: None,
             page_edit: None,
+            owner_attestation: None,
         }
     }
 }

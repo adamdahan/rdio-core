@@ -6,9 +6,10 @@ use std::{
 use chrono::Utc;
 use rdio_crypto::{
     compute_safety_number, create_channel_key_grant, create_pairing_bundle, decrypt_message,
-    encrypt_message, open_channel_key_grant, ChannelKey, ChannelKeyGrant, CryptoError,
-    DeviceIdentity, DevicePublicIdentity, EncryptedMessageEnvelope, MessageContext, PairingBundle,
-    PairingRequest, WorkspaceRootKey,
+    encrypt_message, open_channel_key_grant, owner_key_fingerprint, owner_signing_payload,
+    verify_owner_signature, ChannelKey, ChannelKeyGrant, CryptoError, DeviceIdentity,
+    DevicePublicIdentity, EncryptedMessageEnvelope, MessageContext, PairingBundle, PairingRequest,
+    WorkspaceRootKey,
 };
 use rdio_protocol::{
     DecryptedMessage, PlaintextMessagePayload, PublishEnvelopeRequest, WireEnvelope,
@@ -17,6 +18,26 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::store::{LocalStore, StoreError};
+
+/// Result of verifying a biometric-gated `OwnerAttestation` against pinned `trusted_owners`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerVerification {
+    /// Cryptographically valid Ed25519 signature from an explicitly pinned human owner key.
+    VerifiedPinned {
+        label: String,
+        fingerprint: String,
+        auth_method: String,
+    },
+    /// Valid Ed25519 signature, but the owner public key has NOT been pinned via `rdio trust-owner`.
+    UnpinnedValid {
+        fingerprint: String,
+        auth_method: String,
+    },
+    /// Signature failed verification (tampered, transplanted, or forged).
+    InvalidSignature,
+    /// Message does not carry a biometric owner attestation.
+    None,
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -114,6 +135,42 @@ impl RdioEngine {
                 names
             })
             .unwrap_or_default()
+    }
+
+    /// Cryptographically verifies a message's biometric `OwnerAttestation` (Touch ID / Face ID)
+    /// against both the canonical `rdio-owner-v1` payload AND locally pinned `trusted_owners`.
+    #[must_use]
+    pub fn verify_owner_attestation(&self, msg: &DecryptedMessage) -> OwnerVerification {
+        let Some(ref att) = msg.payload.owner_attestation else {
+            return OwnerVerification::None;
+        };
+        let signed_at_str = att.signed_at.to_rfc3339();
+        let canonical = owner_signing_payload(
+            &msg.workspace_id,
+            &msg.channel_id,
+            &msg.payload.author,
+            &msg.payload.body,
+            msg.payload.command.as_deref(),
+            &signed_at_str,
+        );
+        let Ok(pub_bytes) =
+            verify_owner_signature(&att.owner_pubkey_b64, &att.signature_b64, &canonical)
+        else {
+            return OwnerVerification::InvalidSignature;
+        };
+        let fp = owner_key_fingerprint(&pub_bytes);
+        if let Ok(Some(pinned)) = self.store.find_trusted_owner(&att.owner_pubkey_b64) {
+            OwnerVerification::VerifiedPinned {
+                label: pinned.label,
+                fingerprint: fp,
+                auth_method: att.auth_method.clone(),
+            }
+        } else {
+            OwnerVerification::UnpinnedValid {
+                fingerprint: fp,
+                auth_method: att.auth_method.clone(),
+            }
+        }
     }
 
     fn resolve_channel_key(

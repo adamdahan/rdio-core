@@ -101,6 +101,13 @@ impl DeviceIdentity {
         &self.signing_key
     }
 
+    /// Produces a detached 64-byte Ed25519 signature over arbitrary domain-separated bytes.
+    #[must_use]
+    pub fn sign_detached(&self, bytes: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.signing_key.sign(bytes).to_bytes()
+    }
+
     pub(crate) fn x25519_secret(&self) -> &X25519StaticSecret {
         &self.x25519_secret
     }

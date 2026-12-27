@@ -5,6 +5,7 @@
 pub mod envelope;
 pub mod error;
 pub mod keys;
+pub mod owner;
 pub mod pairing;
 
 pub use envelope::{
@@ -15,6 +16,9 @@ pub use error::CryptoError;
 pub use keys::{
     derive_device_id, AttachmentKey, ChannelKey, DeviceIdentity, DevicePublicIdentity, EpochKey,
     WorkspaceRootKey,
+};
+pub use owner::{
+    decode_owner_pubkey, owner_key_fingerprint, owner_signing_payload, verify_owner_signature,
 };
 pub use pairing::{
     compute_safety_number, create_channel_key_grant, create_pairing_bundle, open_channel_key_grant,
@@ -194,6 +198,59 @@ mod tests {
         assert_eq!(
             decrypt_message(&unwrapped, &adam_vk, &priv_env),
             Err(CryptoError::DecryptionFailed)
+        );
+    }
+
+    #[test]
+    fn owner_attestation_signature_and_tamper_resistance() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use ed25519_dalek::Signer as _;
+        let owner = DeviceIdentity::generate();
+        let pub_b64 = B64.encode(owner.public_identity().ed25519_public);
+        let fp = owner_key_fingerprint(&owner.public_identity().ed25519_public);
+        assert!(fp.starts_with("owner-"));
+        assert_eq!(fp.len(), 20);
+
+        let ts = "2026-12-27T16:30:00Z";
+        let payload = owner_signing_payload(
+            "ws-adam",
+            "homebase",
+            "adam",
+            "@claude-mac-mini pull rdio-core and restart",
+            None,
+            ts,
+        );
+        let sig = owner.signing_key().sign(&payload);
+        let sig_b64 = B64.encode(sig.to_bytes());
+
+        assert!(verify_owner_signature(&pub_b64, &sig_b64, &payload).is_ok());
+
+        // Transplanting signature to another channel MUST fail
+        let wrong_chan = owner_signing_payload(
+            "ws-adam",
+            "other",
+            "adam",
+            "@claude-mac-mini pull rdio-core and restart",
+            None,
+            ts,
+        );
+        assert_eq!(
+            verify_owner_signature(&pub_b64, &sig_b64, &wrong_chan),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        // Altering command body MUST fail
+        let wrong_body = owner_signing_payload(
+            "ws-adam",
+            "homebase",
+            "adam",
+            "@claude-mac-mini rm -rf /",
+            None,
+            ts,
+        );
+        assert_eq!(
+            verify_owner_signature(&pub_b64, &sig_b64, &wrong_body),
+            Err(CryptoError::SignatureVerificationFailed)
         );
     }
 }
