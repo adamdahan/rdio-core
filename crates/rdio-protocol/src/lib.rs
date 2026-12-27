@@ -232,6 +232,9 @@ pub struct PlaintextMessagePayload {
     /// Optional mandatory-biometric (Touch ID / Face ID) Ed25519 owner signature proving human authorship.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_attestation: Option<OwnerAttestation>,
+    /// Optional E2EE live thinking / reasoning text (shown in live Thinking tray or collapsible disclosure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
 }
 
 impl PlaintextMessagePayload {
@@ -257,6 +260,7 @@ impl PlaintextMessagePayload {
             page_presence: None,
             page_edit: None,
             owner_attestation: None,
+            thought: None,
         }
     }
 }

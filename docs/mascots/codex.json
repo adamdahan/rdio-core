@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "codex",
+  "avatar": {
+    "shape": "codex",
+    "face": "none",
+    "color": "#000000"
+  },
+  "state": "idle"
+}

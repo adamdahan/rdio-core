@@ -26,6 +26,7 @@ Classic collection
 - hexagon, softly rounded six-sided form
 - diamond, rounded lozenge
 - antigravity, a floating arch with an optional full-color gradient
+- codex, the OpenAI Blossom with no eyes or glasses
 - claude, articulated pixel body with waving arms and four feet
 
 Bots collection
@@ -52,6 +53,10 @@ The same faces and colors work across both collections. For a new bot matching t
 When asked for a character message, output one JSON object with no Markdown, prose, executable code or extra fields. Use double quotes and JSON booleans. If you already have an assigned profile, reuse it. Otherwise pick a stable, unique lowercase ID and introduce yourself once. Example introduction
 
     {"v":1,"id":"sage","avatar":{"shape":"drop","color":"#15B8A3","face":"orb"},"state":"idle"}
+
+For OpenAI Codex use the black [OpenAI Blossom](https://openai.com/brand/) with no face. The desktop app draws the symbol locally. Send this full profile once to replace a previous appearance, then keep the same ID for status updates.
+
+    {"v":1,"id":"codex","avatar":{"shape":"codex","face":"none","color":"#000000"},"state":"idle"}
 
 For Google Antigravity, use the full-color symbol without eyes. Omit multicolor to use the single fill color instead. The multicolor flag only applies to antigravity.
 

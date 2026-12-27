@@ -178,6 +178,12 @@ pub(crate) async fn tool_post_message(ctx: &ToolContext<'_>, args: &Value) -> Va
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    payload.thought = args
+        .get("thought")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     if let Some(mascot) = args.get("mascot").filter(|v| v.is_object()) {
         if let Some(st) = mascot.get("state").and_then(Value::as_str) {
             payload.state = Some(st.to_owned());
@@ -209,12 +215,24 @@ pub(crate) async fn tool_set_mascot(ctx: &ToolContext<'_>, args: &Value) -> Valu
         .get("state")
         .and_then(Value::as_str)
         .unwrap_or("idle");
-    let mut payload = PlaintextMessagePayload::chat(author, format!("{author} · {state_str}"));
+    let thought = args
+        .get("thought")
+        .or_else(|| args.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let summary = thought.as_deref().map_or_else(
+        || format!("{author} · {state_str}"),
+        |t| format!("{author} · {state_str}: {t}"),
+    );
+    let mut payload = PlaintextMessagePayload::chat(author, summary);
     payload.kind = MessageKind::Status;
     payload.host = Some(ctx.host_label.to_owned());
     payload.agent_kind = Some(infer_agent_kind(author));
     payload.state = Some(state_str.to_owned());
     payload.mascot = Some(mascot.clone());
+    payload.thought = thought;
 
     publish_or_local(ctx, channel, payload, Vec::new()).await
 }
@@ -239,10 +257,22 @@ pub(crate) async fn tool_request_approval(ctx: &ToolContext<'_>, args: &Value) -
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or("Waiting on human approval.");
+    let wait_for_decision = args
+        .get("wait_for_decision")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(180)
+        .clamp(5, 300);
 
     if author.is_empty() || command.is_empty() {
         return mcp_error("author and command are required");
     }
+
+    // Subscribe BEFORE publishing so an instant Touch ID approval can never be missed.
+    let mut rx = wait_for_decision.then(|| ctx.incoming_tx.subscribe());
 
     let mut payload = PlaintextMessagePayload::chat(author, reason);
     payload.kind = MessageKind::ApprovalRequest;
@@ -252,7 +282,75 @@ pub(crate) async fn tool_request_approval(ctx: &ToolContext<'_>, args: &Value) -
     payload.state = Some("waiting".to_owned());
     payload.tags = vec!["gate".to_owned()];
 
-    publish_or_local(ctx, channel, payload, Vec::new()).await
+    let pub_res = publish_or_local(ctx, channel, payload, Vec::new()).await;
+    let Some(ref mut rx) = rx else {
+        return pub_res;
+    };
+    if pub_res.get("isError").and_then(Value::as_bool) == Some(true) {
+        return pub_res;
+    }
+
+    wait_for_approval_decision(ctx.engine, rx, channel, command, timeout_secs).await
+}
+
+async fn wait_for_approval_decision(
+    engine: &RdioEngine,
+    rx: &mut broadcast::Receiver<DecryptedMessage>,
+    channel: &str,
+    command: &str,
+    timeout_secs: u64,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return mcp_ok(&format!(
+                "PENDING (timeout after {timeout_secs}s waiting for human Touch ID decision in #{channel} for `{command}`)"
+            ));
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(msg)) => {
+                if msg.channel_id != channel || msg.payload.kind != MessageKind::ApprovalDecision {
+                    continue;
+                }
+                let cmd_matches = msg
+                    .payload
+                    .command
+                    .as_deref()
+                    .is_none_or(|c| c.trim() == command);
+                if !cmd_matches {
+                    continue;
+                }
+                let verified_tag = match engine.verify_owner_attestation(&msg) {
+                    OwnerVerification::VerifiedPinned {
+                        label, fingerprint, ..
+                    } => format!("VERIFIED OWNER {label} ({fingerprint}) · Touch ID"),
+                    OwnerVerification::UnpinnedValid { fingerprint, .. } => {
+                        format!("UNPINNED OWNER KEY ({fingerprint})")
+                    }
+                    OwnerVerification::InvalidSignature => {
+                        return mcp_error(
+                            "DENIED: invalid owner biometric signature on approval decision",
+                        );
+                    }
+                    OwnerVerification::None => "UNVERIFIED (no biometric signature)".to_owned(),
+                };
+                let denied = msg.payload.body.to_ascii_lowercase().starts_with("denied");
+                let verdict = if denied { "DENIED" } else { "APPROVED" };
+                return mcp_ok(&format!(
+                    "{verdict} [{verified_tag}] — #{seq} {body}",
+                    seq = msg.seq_id,
+                    body = msg.payload.body
+                ));
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
+                return mcp_ok(&format!(
+                    "PENDING (stream closed or timed out after {timeout_secs}s for `{command}`)"
+                ));
+            }
+        }
+    }
 }
 
 pub(crate) fn tool_list_channels(ctx: &ToolContext<'_>) -> Value {
