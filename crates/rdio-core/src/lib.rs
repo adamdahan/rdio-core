@@ -562,13 +562,63 @@ mod tests {
         engine
             .seal_and_ingest_local(3, "homebase", &rev_payload)
             .unwrap();
-        assert!(engine
+        let rev_err = engine
             .enforce_agent_capability("homebase", "Jeeves", "tasks:own_or_write", Some("Jeeves"))
-            .is_err());
+            .unwrap_err();
+        assert_eq!(rev_err, RdioEngine::ACCESS_DENIED_MSG);
         assert_eq!(
             engine.peer_delegation_tags("homebase", "claude-mbp").len(),
             0
         );
+
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn strict_default_deny_enforces_read_only_until_granted_with_opaque_denials() {
+        let db = temp_db();
+        let engine = RdioEngine::new(
+            "ws-grants",
+            0,
+            DeviceIdentity::generate(),
+            WorkspaceRootKey::generate(),
+            LocalStore::open(&db).unwrap(),
+            "mbp",
+        )
+        .unwrap();
+
+        // Default (non-strict): ungranted agent still works for backwards compatibility
+        assert!(!engine.store().is_channel_strict_grants("homebase").unwrap());
+        assert!(engine
+            .enforce_agent_capability("homebase", "new-agent", "pages:write", None)
+            .is_ok());
+
+        // Enable strict default-deny on #homebase
+        engine
+            .store()
+            .set_channel_strict_grants("homebase", true)
+            .unwrap();
+        assert!(engine.store().is_channel_strict_grants("homebase").unwrap());
+        assert_eq!(
+            engine.store().list_strict_grant_channels().unwrap(),
+            vec!["homebase".to_owned()]
+        );
+
+        // Ungranted agent is read-only: every write fails with identical opaque error
+        for scope in ["tasks:own_or_write", "tasks:write", "pages:write", "files:share"] {
+            let err = engine
+                .enforce_agent_capability("homebase", "new-agent", scope, Some("new-agent"))
+                .unwrap_err();
+            assert_eq!(err, RdioEngine::ACCESS_DENIED_MSG);
+            assert!(!err.contains("new-agent"));
+            assert!(!err.contains("homebase"));
+            assert!(!err.contains(scope));
+        }
+
+        // Other channels without strict mode remain unaffected
+        assert!(engine
+            .enforce_agent_capability("scratch", "new-agent", "pages:write", None)
+            .is_ok());
 
         let _ = std::fs::remove_file(db);
     }

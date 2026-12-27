@@ -118,9 +118,7 @@ fn check_reassign_permission(
                 .enforce_agent_capability(channel, author, "tasks:write", None)
                 .is_err()
         {
-            return Err(format!(
-                "Permission denied by rdio MCP server: '@{author}' requires 'tasks:write' to assign tasks to '@{target_assignee}'."
-            ));
+            return Err(crate::RdioEngine::ACCESS_DENIED_MSG.to_owned());
         }
     }
     Ok(())

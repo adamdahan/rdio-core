@@ -178,6 +178,12 @@ impl LocalStore {
                 fingerprint TEXT NOT NULL,
                 trusted_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS channel_policies (
+                channel_id TEXT PRIMARY KEY,
+                strict_grants INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
         // Seamless migration for existing SQLite databases created before CRDT sync.
@@ -709,6 +715,49 @@ impl LocalStore {
              ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map(params![channel_id, grantee.trim()], parse_grant_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Sets whether `channel_id` enforces default-deny (read-only until Touch ID grant) for MCP writes.
+    pub fn set_channel_strict_grants(
+        &self,
+        channel_id: &str,
+        strict: bool,
+    ) -> Result<(), StoreError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO channel_policies (channel_id, strict_grants, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                strict_grants = excluded.strict_grants,
+                updated_at = excluded.updated_at",
+            params![channel_id.trim(), i32::from(strict), now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` when `channel_id` requires an explicit active Touch ID grant for MCP writes.
+    pub fn is_channel_strict_grants(&self, channel_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT strict_grants FROM channel_policies WHERE lower(channel_id) = lower(?1)",
+                params![channel_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    /// Lists channel IDs that currently have default-deny strict ACL enabled.
+    pub fn list_strict_grant_channels(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT channel_id FROM channel_policies WHERE strict_grants != 0 ORDER BY channel_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }

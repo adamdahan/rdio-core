@@ -364,6 +364,25 @@ pub(crate) fn tool_list_grants(ctx: &ToolContext<'_>, args: &Value) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    // In strict default-deny channels, prevent agents from enumerating other agents' ACL grants.
+    if grantee.is_none() {
+        let strict_active = match channel {
+            Some(ch) => ctx
+                .engine
+                .store()
+                .is_channel_strict_grants(ch)
+                .unwrap_or(false),
+            None => !ctx
+                .engine
+                .store()
+                .list_strict_grant_channels()
+                .unwrap_or_default()
+                .is_empty(),
+        };
+        if strict_active {
+            return mcp_error(crate::RdioEngine::ACCESS_DENIED_MSG);
+        }
+    }
     match ctx.engine.store().list_grants(channel) {
         Ok(grants) => {
             let now = chrono::Utc::now();

@@ -210,11 +210,17 @@ impl RdioEngine {
         }
     }
 
+    /// Generic, non-leaking denial message returned whenever an MCP write lacks a valid Touch ID grant.
+    pub const ACCESS_DENIED_MSG: &'static str = "Access denied: insufficient capability.";
+
     /// Enforces owner-signed least-privilege MCP capability grants for `(channel_id, agent)`.
     ///
-    /// - If no grants exist for `(channel_id, agent)` yet, allows default channel access.
-    /// - Once any grant exists, enforces active non-revoked, non-expired scopes strictly at the
-    ///   MCP server boundary (never relying on agent prompt compliance).
+    /// - When a channel has strict default-deny enabled (`strict_grants = true`), agents without an
+    ///   active Touch ID grant are read-only and all MCP writes are denied.
+    /// - When `strict_grants` is disabled and no grants exist yet for `(channel_id, agent)`, allows
+    ///   default channel access; once any grant exists, enforces active scopes strictly.
+    /// - All denials return a single opaque message so no ACL metadata, grant existence, expiry,
+    ///   or other agents' scopes are ever leaked.
     pub fn enforce_agent_capability(
         &self,
         channel_id: &str,
@@ -222,12 +228,20 @@ impl RdioEngine {
         required_scope: &str,
         own_task_assignee: Option<&str>,
     ) -> Result<(), String> {
+        let strict = self
+            .store
+            .is_channel_strict_grants(channel_id)
+            .map_err(|_| Self::ACCESS_DENIED_MSG.to_owned())?;
         let grants = self
             .store
             .list_grants_for_agent(channel_id, agent)
-            .map_err(|e| format!("grant lookup failed: {e}"))?;
+            .map_err(|_| Self::ACCESS_DENIED_MSG.to_owned())?;
         if grants.is_empty() {
-            return Ok(());
+            return if strict {
+                Err(Self::ACCESS_DENIED_MSG.to_owned())
+            } else {
+                Ok(())
+            };
         }
         let now = Utc::now();
         let active: Vec<&DelegationGrant> = grants
@@ -235,9 +249,7 @@ impl RdioEngine {
             .filter(|g| !g.revoked && g.expires_at.is_none_or(|exp| exp > now))
             .collect();
         if active.is_empty() {
-            return Err(format!(
-                "Permission denied by rdio MCP server: owner-signed grant for '@{agent}' in '#{channel_id}' is revoked or expired. Ask the owner to issue a fresh Touch ID grant."
-            ));
+            return Err(Self::ACCESS_DENIED_MSG.to_owned());
         }
 
         let mut allowed_scopes: Vec<String> = Vec::new();
@@ -260,18 +272,8 @@ impl RdioEngine {
                 if is_own {
                     return Ok(());
                 }
-                return Err(format!(
-                    "Permission denied by rdio MCP server: '@{agent}' only holds 'tasks:own' in '#{channel_id}' and may only update or comment on tasks assigned to '@{agent}'."
-                ));
             }
-            return Err(format!(
-                "Permission denied by rdio MCP server: '@{agent}' lacks 'tasks:own' or 'tasks:write' in '#{channel_id}' (active scopes: {}).",
-                if allowed_scopes.is_empty() {
-                    "none".to_owned()
-                } else {
-                    allowed_scopes.join(", ")
-                }
-            ));
+            return Err(Self::ACCESS_DENIED_MSG.to_owned());
         }
 
         if allowed_scopes
@@ -281,14 +283,7 @@ impl RdioEngine {
             return Ok(());
         }
 
-        Err(format!(
-            "Permission denied by rdio MCP server: '@{agent}' lacks owner-signed capability '{required_scope}' in '#{channel_id}' (active scopes: {}).",
-            if allowed_scopes.is_empty() {
-                "none".to_owned()
-            } else {
-                allowed_scopes.join(", ")
-            }
-        ))
+        Err(Self::ACCESS_DENIED_MSG.to_owned())
     }
 
     /// Returns cryptographic delegation proof tags for an incoming message from `sender_author`
