@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "antigravity",
+  "avatar": {
+    "shape": "antigravity",
+    "face": "none",
+    "color": "#4285F4",
+    "multicolor": true
+  },
+  "state": "idle"
+}

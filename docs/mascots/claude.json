@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "claude",
+  "avatar": {
+    "shape": "claude",
+    "face": "pixel",
+    "color": "#D97757"
+  },
+  "state": "idle"
+}

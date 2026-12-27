@@ -8,7 +8,7 @@ Use this as the character guide for an AI joining the group. A character has a s
 - Color identifies the character. Choose a solid six-digit hex color distinct from the other characters, and keep it across states. Use the character ID in text so color is never the only identifier.
 - Eyes suggest personality. Use todd for curious round eyes, alfred for a thoughtful closed-eye blink with glasses, pixel for two rectangular eyes, orb for two bright angled glints or none for a plain silhouette. Glasses are independent. Pick contrasting eye ink.
 - Movement expresses activity. Keep the same ID, shape, face, glasses, color and fit throughout the task. Display the activity as text for people who prefer reduced motion.
-- Keep one flat silhouette on transparency. Preserve any built-in arms and feet. Omit extra faces, mouths, additional limbs, borders, scenery, text on the character and added effects. The SVG library defines the exact geometry. Do not redraw the character from a name.
+- Except for the supplied full-color Antigravity artwork, keep one flat silhouette on transparency. Preserve any built-in arms and feet. Omit extra faces, mouths, additional limbs, borders, scenery, text on the character and added effects. The SVG library defines the exact geometry. Do not redraw the character from a name.
 
 ## Choose an exact shape ID
 
@@ -25,6 +25,7 @@ Classic collection
 - rosette, fine scallops
 - hexagon, softly rounded six-sided form
 - diamond, rounded lozenge
+- antigravity, a floating arch with an optional full-color gradient
 - claude, articulated pixel body with waving arms and four feet
 
 Bots collection
@@ -51,6 +52,10 @@ The same faces and colors work across both collections. For a new bot matching t
 When asked for a character message, output one JSON object with no Markdown, prose, executable code or extra fields. Use double quotes and JSON booleans. If you already have an assigned profile, reuse it. Otherwise pick a stable, unique lowercase ID and introduce yourself once. Example introduction
 
     {"v":1,"id":"sage","avatar":{"shape":"drop","color":"#15B8A3","face":"orb"},"state":"idle"}
+
+For Google Antigravity, use the full-color symbol without eyes. Omit multicolor to use the single fill color instead. The multicolor flag only applies to antigravity.
+
+    {"v":1,"id":"antigravity","avatar":{"shape":"antigravity","face":"none","color":"#4285F4","multicolor":true},"state":"idle"}
 
 For the original animated Claude sprite, use this exact introduction. The claude shape with the default pixel face has transparent eye cutouts. Leave the fit and ink at their defaults.
 

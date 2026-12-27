@@ -37,6 +37,9 @@
         "color"
       ],
       "properties": {
+        "multicolor": {
+          "type": "boolean"
+        },
         "shape": {
           "enum": [
             "bloom",
@@ -51,6 +54,7 @@
             "hexagon",
             "diamond",
             "claude",
+            "antigravity",
             "globe",
             "cloud",
             "square",
@@ -122,6 +126,15 @@
         },
         "pair": {
           "type": "boolean"
+        }
+      },
+      "dependentSchemas": {
+        "multicolor": {
+          "properties": {
+            "shape": {
+              "const": "antigravity"
+            }
+          }
         }
       },
       "if": {
