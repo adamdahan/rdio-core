@@ -760,13 +760,15 @@ fn spawn_ws_loop(
             {
                 Ok(mut ws) => {
                     info!(relay = %session.relay_url, workspace = %session.workspace_id, "WebSocket connected (zero polling)");
-                    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+                    let _ = ws_client.sync_peers(&ws_engine).await;
+                    let mut keepalive = tokio::time::interval(Duration::from_secs(20));
+                    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     keepalive.tick().await;
                     loop {
                         tokio::select! {
                             _ = keepalive.tick() => {
-                                if ws.send_ping().await.is_err() {
-                                    warn!("WebSocket keepalive failed; reconnecting in 2s");
+                                if let Err(e) = ws.send_ping().await {
+                                    warn!(error = %e, "WebSocket keepalive/liveness failed; reconnecting in 2s");
                                     break;
                                 }
                             }

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use futures_util::{SinkExt, StreamExt};
 use rdio_protocol::{
     ChannelInvite, DecryptedMessage, DeviceRegistration, PublishEnvelopeRequest, RelayEvent,
@@ -27,6 +29,8 @@ pub enum WsError {
     Store(#[from] crate::store::StoreError),
     #[error("websocket closed")]
     Closed,
+    #[error("websocket stale (no server frame or pong within liveness window)")]
+    StaleConnection,
 }
 
 /// Real-time local event emitted by `WsRelayClient` after verifying and decrypting incoming frames.
@@ -66,9 +70,14 @@ pub enum LocalRealtimeEvent {
     RelayError(String),
 }
 
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_STALE_AFTER: Duration = Duration::from_secs(60);
+
 /// Persistent bidirectional WebSocket client to `rdio-relay` (zero polling, sub-millisecond fanout).
 pub struct WsRelayClient {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    last_rx_at: Instant,
 }
 
 impl std::fmt::Debug for WsRelayClient {
@@ -111,15 +120,30 @@ impl WsRelayClient {
         )?;
         req.headers_mut().insert("Authorization", auth_val);
 
-        let (socket, _) = connect_async(req).await?;
-        Ok(Self { socket })
+        let (socket, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(req))
+            .await
+            .map_err(|_| WsError::StaleConnection)??;
+        Ok(Self {
+            socket,
+            last_rx_at: Instant::now(),
+        })
+    }
+
+    /// Returns `true` when no frame (`Pong`, `Ping`, or event) has arrived within `max_silence`.
+    pub fn is_stale(&self, max_silence: Duration) -> bool {
+        self.last_rx_at.elapsed() > max_silence
     }
 
     /// Sends an already-encrypted envelope directly over the open WebSocket (zero extra HTTP round-trip).
     pub async fn publish_envelope(&mut self, env: PublishEnvelopeRequest) -> Result<(), WsError> {
         let frame = WsClientFrame::Publish(env);
         let txt = serde_json::to_string(&frame)?;
-        self.socket.send(Message::Text(txt.into())).await?;
+        tokio::time::timeout(
+            WS_WRITE_TIMEOUT,
+            self.socket.send(Message::Text(txt.into())),
+        )
+        .await
+        .map_err(|_| WsError::StaleConnection)??;
         Ok(())
     }
 
@@ -131,14 +155,29 @@ impl WsRelayClient {
             seq_id,
         };
         let txt = serde_json::to_string(&frame)?;
-        self.socket.send(Message::Text(txt.into())).await?;
+        tokio::time::timeout(
+            WS_WRITE_TIMEOUT,
+            self.socket.send(Message::Text(txt.into())),
+        )
+        .await
+        .map_err(|_| WsError::StaleConnection)??;
         Ok(())
     }
 
-    /// Sends a lightweight JSON `Ping` keepalive frame (prevents Heroku / proxy idle timeouts).
+    /// Checks server liveness and sends a lightweight JSON `Ping` keepalive frame.
+    /// Returns `Err(WsError::StaleConnection)` immediately if no `Pong` or event arrived
+    /// within the liveness window (60s), catching half-open TCP sockets after NAT/dyno drops.
     pub async fn send_ping(&mut self) -> Result<(), WsError> {
+        if self.is_stale(WS_STALE_AFTER) {
+            return Err(WsError::StaleConnection);
+        }
         let txt = serde_json::to_string(&WsClientFrame::Ping)?;
-        self.socket.send(Message::Text(txt.into())).await?;
+        tokio::time::timeout(
+            WS_WRITE_TIMEOUT,
+            self.socket.send(Message::Text(txt.into())),
+        )
+        .await
+        .map_err(|_| WsError::StaleConnection)??;
         Ok(())
     }
 
@@ -149,7 +188,9 @@ impl WsRelayClient {
             let Some(frame_res) = self.socket.next().await else {
                 return Err(WsError::Closed);
             };
-            match frame_res? {
+            let msg = frame_res?;
+            self.last_rx_at = Instant::now();
+            match msg {
                 Message::Text(txt) => {
                     let parsed: WsServerFrame = serde_json::from_str(&txt)?;
                     match parsed {
@@ -175,7 +216,9 @@ impl WsRelayClient {
                     }
                 }
                 Message::Ping(p) => {
-                    self.socket.send(Message::Pong(p)).await?;
+                    tokio::time::timeout(WS_WRITE_TIMEOUT, self.socket.send(Message::Pong(p)))
+                        .await
+                        .map_err(|_| WsError::StaleConnection)??;
                 }
                 Message::Close(_) => return Err(WsError::Closed),
                 _ => {}
