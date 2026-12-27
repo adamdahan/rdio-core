@@ -276,7 +276,7 @@ fn mcp_messaging_tools() -> Vec<Value> {
         }),
         json!({
             "name": "request_approval",
-            "description": "Post an Approval Gate card to the rdio Human Control Plane asking the human to approve a command with Touch ID / Face ID. Set `wait_for_decision: true` to block cleanly until the human clicks Approve or Deny in rdio.",
+            "description": "ALWAYS call this when you need human sign-off (deploys, paid add-ons, destructive actions, credentials, or QA scope) — NEVER tell the human to switch back to ChatGPT, Codex, Claude, or another app to confirm. Renders an inline Touch ID / Face ID Approve & Deny card directly inside the rdio message row. Set `wait_for_decision: true` to block cleanly until they tap Approve or Deny.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
