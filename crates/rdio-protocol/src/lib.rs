@@ -46,6 +46,8 @@ pub enum MessageKind {
     ApprovalDecision,
     TaskEvent,
     PageEvent,
+    /// Touch ID / Face ID owner-signed scoped agent delegation grant (`DelegationGrant`).
+    GrantEvent,
 }
 
 /// Kanban column status for a channel or workspace task.
@@ -180,6 +182,35 @@ pub struct OwnerAttestation {
     pub signature_b64: String,
 }
 
+/// Owner-authorized, Touch ID–signed, least-privilege scoped capability grant (`rdio-grant-v1`).
+///
+/// Enforced directly by every local `rdio` MCP server (write-side capability check) and surfaced
+/// cryptographically on incoming peer messages (read-side delegation proof).
+/// Privileged actions (production deploys, credentials, owner approvals) are never delegatable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationGrant {
+    pub grant_id: String,
+    pub workspace_id: String,
+    pub channel_id: String,
+    /// Agent nick receiving these scoped capabilities (e.g. `Jeeves`).
+    pub grantee: String,
+    /// Peer agent nicks authorized by the owner to direct `grantee` within `scopes`
+    /// (e.g. `["claude-mbp", "claude-mac-mini"]`).
+    #[serde(default)]
+    pub directed_by: Vec<String>,
+    /// Allowed least-privilege scopes: `tasks:own`, `tasks:write`, `pages:write`, `files:share`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Optional RFC3339 expiration timestamp (time-limited delegation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Set true (with fresh Touch ID signature) to revoke this grant immediately across all devices.
+    #[serde(default)]
+    pub revoked: bool,
+    /// Mandatory biometric Ed25519 signature by the human owner over canonical `rdio-grant-v1` bytes.
+    pub attestation: OwnerAttestation,
+}
+
 /// Plaintext payload serialized to JSON *before* `rdio-crypto` encryption (never sent to the relay in plaintext).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaintextMessagePayload {
@@ -235,6 +266,9 @@ pub struct PlaintextMessagePayload {
     /// Optional E2EE live thinking / reasoning text (shown in live Thinking tray or collapsible disclosure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought: Option<String>,
+    /// Optional Touch ID–signed scoped agent delegation grant (`MessageKind::GrantEvent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<DelegationGrant>,
 }
 
 impl PlaintextMessagePayload {
@@ -261,6 +295,7 @@ impl PlaintextMessagePayload {
             page_edit: None,
             owner_attestation: None,
             thought: None,
+            grant: None,
         }
     }
 }

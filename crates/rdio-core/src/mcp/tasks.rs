@@ -62,6 +62,15 @@ pub(crate) async fn tool_comment_task(ctx: &ToolContext<'_>, args: &Value) -> Va
         .or_else(|| existing.as_ref().map(|t| t.channel_id.as_str()))
         .unwrap_or("homebase");
 
+    if let Err(denied) = ctx.engine.enforce_agent_capability(
+        channel,
+        author,
+        "tasks:own_or_write",
+        existing.as_ref().and_then(|t| t.assignee.as_deref()),
+    ) {
+        return mcp_error(&denied);
+    }
+
     if ctx.engine.is_shared_channel(channel) {
         let findings = scan_outbound_secrets(body);
         if !findings.is_empty() {
@@ -94,6 +103,27 @@ pub(crate) fn tool_list_tasks(ctx: &ToolContext<'_>, args: &Value) -> Value {
         },
         Err(e) => mcp_error(&e.to_string()),
     }
+}
+
+fn check_reassign_permission(
+    ctx: &ToolContext<'_>,
+    channel: &str,
+    author: &str,
+    assignee: Option<&str>,
+) -> Result<(), String> {
+    if let Some(target_assignee) = assignee {
+        if !target_assignee.eq_ignore_ascii_case(author)
+            && ctx
+                .engine
+                .enforce_agent_capability(channel, author, "tasks:write", None)
+                .is_err()
+        {
+            return Err(format!(
+                "Permission denied by rdio MCP server: '@{author}' requires 'tasks:write' to assign tasks to '@{target_assignee}'."
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn tool_upsert_task(ctx: &ToolContext<'_>, args: &Value) -> Value {
@@ -130,6 +160,15 @@ pub(crate) async fn tool_upsert_task(ctx: &ToolContext<'_>, args: &Value) -> Val
             ToOwned::to_owned,
         );
     let existing = ctx.engine.store().get_task(&task_id).ok().flatten();
+    let existing_assignee = existing.as_ref().and_then(|t| t.assignee.as_deref());
+    if let Err(denied) = ctx.engine.enforce_agent_capability(
+        channel,
+        author,
+        "tasks:own_or_write",
+        existing_assignee,
+    ) {
+        return mcp_error(&denied);
+    }
     let status = args
         .get("status")
         .and_then(Value::as_str)
@@ -142,6 +181,9 @@ pub(crate) async fn tool_upsert_task(ctx: &ToolContext<'_>, args: &Value) -> Val
         .map(|s| s.trim().trim_start_matches('@').to_owned())
         .filter(|s| !s.is_empty())
         .or_else(|| existing.as_ref().and_then(|t| t.assignee.clone()));
+    if let Err(denied) = check_reassign_permission(ctx, channel, author, assignee.as_deref()) {
+        return mcp_error(&denied);
+    }
     let source_seq_id = args
         .get("source_seq_id")
         .and_then(Value::as_i64)
@@ -202,6 +244,12 @@ pub(crate) async fn tool_delete_task(ctx: &ToolContext<'_>, args: &Value) -> Val
         .trim_start_matches('#');
     if author.is_empty() || task_id.is_empty() {
         return mcp_error("author and task_id are required");
+    }
+    if let Err(denied) = ctx
+        .engine
+        .enforce_agent_capability(channel, author, "tasks:write", None)
+    {
+        return mcp_error(&denied);
     }
 
     let task = TaskRecord {

@@ -6,13 +6,14 @@ use std::{
 use chrono::Utc;
 use rdio_crypto::{
     compute_safety_number, create_channel_key_grant, create_pairing_bundle, decrypt_message,
-    encrypt_message, open_channel_key_grant, owner_key_fingerprint, owner_signing_payload,
-    verify_owner_signature, ChannelKey, ChannelKeyGrant, CryptoError, DeviceIdentity,
-    DevicePublicIdentity, EncryptedMessageEnvelope, MessageContext, PairingBundle, PairingRequest,
-    WorkspaceRootKey,
+    encrypt_message, grant_signing_payload, open_channel_key_grant, owner_key_fingerprint,
+    owner_signing_payload, verify_owner_signature, ChannelKey, ChannelKeyGrant, CryptoError,
+    DeviceIdentity, DevicePublicIdentity, EncryptedMessageEnvelope, MessageContext, PairingBundle,
+    PairingRequest, WorkspaceRootKey,
 };
 use rdio_protocol::{
-    DecryptedMessage, PlaintextMessagePayload, PublishEnvelopeRequest, WireEnvelope,
+    DecryptedMessage, DelegationGrant, PlaintextMessagePayload, PublishEnvelopeRequest,
+    WireEnvelope,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -171,6 +172,162 @@ impl RdioEngine {
                 auth_method: att.auth_method.clone(),
             }
         }
+    }
+
+    /// Strictly verifies a `DelegationGrant`'s biometric Ed25519 signature over canonical
+    /// `rdio-grant-v1` bytes and checks whether the signing owner key is pinned locally.
+    pub fn verify_delegation_grant(&self, grant: &DelegationGrant) -> OwnerVerification {
+        let att = &grant.attestation;
+        let expires_str = grant.expires_at.map(|dt| dt.to_rfc3339());
+        let canonical = grant_signing_payload(
+            &grant.workspace_id,
+            &grant.channel_id,
+            &grant.grant_id,
+            &grant.grantee,
+            &grant.directed_by,
+            &grant.scopes,
+            expires_str.as_deref(),
+            grant.revoked,
+            &att.signed_at.to_rfc3339(),
+        );
+        let Ok(pub_bytes) =
+            verify_owner_signature(&att.owner_pubkey_b64, &att.signature_b64, &canonical)
+        else {
+            return OwnerVerification::InvalidSignature;
+        };
+        let fp = owner_key_fingerprint(&pub_bytes);
+        if let Ok(Some(trusted)) = self.store.find_trusted_owner(&att.owner_pubkey_b64) {
+            OwnerVerification::VerifiedPinned {
+                label: trusted.label,
+                fingerprint: fp,
+                auth_method: att.auth_method.clone(),
+            }
+        } else {
+            OwnerVerification::UnpinnedValid {
+                fingerprint: fp,
+                auth_method: att.auth_method.clone(),
+            }
+        }
+    }
+
+    /// Enforces owner-signed least-privilege MCP capability grants for `(channel_id, agent)`.
+    ///
+    /// - If no grants exist for `(channel_id, agent)` yet, allows default channel access.
+    /// - Once any grant exists, enforces active non-revoked, non-expired scopes strictly at the
+    ///   MCP server boundary (never relying on agent prompt compliance).
+    pub fn enforce_agent_capability(
+        &self,
+        channel_id: &str,
+        agent: &str,
+        required_scope: &str,
+        own_task_assignee: Option<&str>,
+    ) -> Result<(), String> {
+        let grants = self
+            .store
+            .list_grants_for_agent(channel_id, agent)
+            .map_err(|e| format!("grant lookup failed: {e}"))?;
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let active: Vec<&DelegationGrant> = grants
+            .iter()
+            .filter(|g| !g.revoked && g.expires_at.is_none_or(|exp| exp > now))
+            .collect();
+        if active.is_empty() {
+            return Err(format!(
+                "Permission denied by rdio MCP server: owner-signed grant for '@{agent}' in '#{channel_id}' is revoked or expired. Ask the owner to issue a fresh Touch ID grant."
+            ));
+        }
+
+        let mut allowed_scopes: Vec<String> = Vec::new();
+        for g in &active {
+            for s in &g.scopes {
+                let norm = s.trim().to_ascii_lowercase();
+                if !allowed_scopes.contains(&norm) {
+                    allowed_scopes.push(norm);
+                }
+            }
+        }
+
+        if required_scope == "tasks:own_or_write" {
+            if allowed_scopes.iter().any(|s| s == "tasks:write") {
+                return Ok(());
+            }
+            if allowed_scopes.iter().any(|s| s == "tasks:own") {
+                let is_own =
+                    own_task_assignee.is_some_and(|a| a.trim().eq_ignore_ascii_case(agent.trim()));
+                if is_own {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Permission denied by rdio MCP server: '@{agent}' only holds 'tasks:own' in '#{channel_id}' and may only update or comment on tasks assigned to '@{agent}'."
+                ));
+            }
+            return Err(format!(
+                "Permission denied by rdio MCP server: '@{agent}' lacks 'tasks:own' or 'tasks:write' in '#{channel_id}' (active scopes: {}).",
+                if allowed_scopes.is_empty() {
+                    "none".to_owned()
+                } else {
+                    allowed_scopes.join(", ")
+                }
+            ));
+        }
+
+        if allowed_scopes
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(required_scope))
+        {
+            return Ok(());
+        }
+
+        Err(format!(
+            "Permission denied by rdio MCP server: '@{agent}' lacks owner-signed capability '{required_scope}' in '#{channel_id}' (active scopes: {}).",
+            if allowed_scopes.is_empty() {
+                "none".to_owned()
+            } else {
+                allowed_scopes.join(", ")
+            }
+        ))
+    }
+
+    /// Returns cryptographic delegation proof tags for an incoming message from `sender_author`
+    /// when a pinned human owner has Touch ID–signed an active grant allowing `sender_author`
+    /// to direct one or more grantees in `channel_id`.
+    #[must_use]
+    pub fn peer_delegation_tags(&self, channel_id: &str, sender_author: &str) -> Vec<String> {
+        let Ok(grants) = self.store.list_grants(Some(channel_id)) else {
+            return Vec::new();
+        };
+        let now = Utc::now();
+        let mut tags = Vec::new();
+        for g in grants {
+            if g.revoked || g.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            let can_direct = g
+                .directed_by
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(sender_author.trim()));
+            if !can_direct {
+                continue;
+            }
+            if let OwnerVerification::VerifiedPinned {
+                label, fingerprint, ..
+            } = self.verify_delegation_grant(&g)
+            {
+                let exp_note = g.expires_at.map_or_else(String::new, |dt| {
+                    format!(" · until {}", dt.format("%Y-%m-%d"))
+                });
+                tags.push(format!(
+                    "[DELEGATED BY OWNER {label} (Touch ID ✓ {fingerprint}) · {} -> {} · scopes: {}{exp_note}]",
+                    sender_author.trim(),
+                    g.grantee,
+                    g.scopes.join(", ")
+                ));
+            }
+        }
+        tags
     }
 
     fn resolve_channel_key(
@@ -356,6 +513,17 @@ impl RdioEngine {
                 let _ = self.store.delete_page(&page.page_id);
             } else {
                 let _ = self.store.upsert_page(page);
+            }
+        }
+        if let Some(ref grant) = msg.payload.grant {
+            if grant.workspace_id == msg.workspace_id
+                && grant.channel_id.eq_ignore_ascii_case(&msg.channel_id)
+                && matches!(
+                    self.verify_delegation_grant(grant),
+                    OwnerVerification::VerifiedPinned { .. }
+                )
+            {
+                let _ = self.store.upsert_grant(grant);
             }
         }
         Ok(msg)

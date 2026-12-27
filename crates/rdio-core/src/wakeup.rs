@@ -29,7 +29,10 @@ pub enum WakeupTarget {
 pub fn should_wake(msg: &DecryptedMessage, local_nick: &str, only_mentions: bool) -> bool {
     if matches!(
         msg.payload.kind,
-        MessageKind::Status | MessageKind::TaskEvent | MessageKind::PageEvent
+        MessageKind::Status
+            | MessageKind::TaskEvent
+            | MessageKind::PageEvent
+            | MessageKind::GrantEvent
     ) {
         return false;
     }

@@ -244,6 +244,12 @@ pub(crate) async fn tool_upsert_page(ctx: &ToolContext<'_>, args: &Value) -> Val
             || format!("page_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             ToOwned::to_owned,
         );
+    if let Err(denied) = ctx
+        .engine
+        .enforce_agent_capability(channel, author, "pages:write", None)
+    {
+        return mcp_error(&denied);
+    }
     let existing = ctx.engine.store().get_page(&page_id).ok().flatten();
     let tags: Vec<String> = args
         .get("tags")
@@ -347,6 +353,13 @@ pub(crate) async fn tool_edit_page_block(ctx: &ToolContext<'_>, args: &Value) ->
         .filter(|s| !s.is_empty())
         .unwrap_or(&page.channel_id)
         .to_owned();
+
+    if let Err(denied) = ctx
+        .engine
+        .enforce_agent_capability(&channel, author, "pages:write", None)
+    {
+        return mcp_error(&denied);
+    }
 
     if ctx.engine.is_shared_channel(&channel) && !markdown.is_empty() {
         let findings = scan_outbound_secrets(markdown);
@@ -483,6 +496,12 @@ pub(crate) async fn tool_delete_page(ctx: &ToolContext<'_>, args: &Value) -> Val
         .trim_start_matches('#');
     if author.is_empty() || page_id.is_empty() {
         return mcp_error("author and page_id are required");
+    }
+    if let Err(denied) = ctx
+        .engine
+        .enforce_agent_capability(channel, author, "pages:write", None)
+    {
+        return mcp_error(&denied);
     }
 
     let tombstone = PageRecord {

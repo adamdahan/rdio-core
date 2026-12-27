@@ -417,4 +417,159 @@ mod tests {
 
         let _ = std::fs::remove_file(db);
     }
+
+    fn make_signed_test_grant(
+        owner_key: &DeviceIdentity,
+        scopes: &[&str],
+        directed_by: &[&str],
+        expires_at: chrono::DateTime<chrono::Utc>,
+        revoked: bool,
+    ) -> rdio_protocol::DelegationGrant {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use rdio_crypto::{grant_signing_payload, owner_key_fingerprint};
+
+        let pub_b64 = B64.encode(owner_key.public_identity().ed25519_public);
+        let fp = owner_key_fingerprint(&owner_key.public_identity().ed25519_public);
+        let signed_at = chrono::Utc::now();
+        let dirs: Vec<String> = directed_by.iter().map(|s| (*s).to_owned()).collect();
+        let sc: Vec<String> = scopes.iter().map(|s| (*s).to_owned()).collect();
+        let canonical = grant_signing_payload(
+            "ws-grants",
+            "homebase",
+            "grant_jeeves_1",
+            "Jeeves",
+            &dirs,
+            &sc,
+            Some(&expires_at.to_rfc3339()),
+            revoked,
+            &signed_at.to_rfc3339(),
+        );
+        rdio_protocol::DelegationGrant {
+            grant_id: "grant_jeeves_1".into(),
+            workspace_id: "ws-grants".into(),
+            channel_id: "homebase".into(),
+            grantee: "Jeeves".into(),
+            directed_by: dirs,
+            scopes: sc,
+            expires_at: Some(expires_at),
+            revoked,
+            attestation: rdio_protocol::OwnerAttestation {
+                owner_pubkey_b64: pub_b64,
+                fingerprint: fp,
+                signed_at,
+                auth_method: "touch_id".into(),
+                signature_b64: B64.encode(owner_key.sign_detached(&canonical)),
+            },
+        }
+    }
+
+    #[test]
+    fn touch_id_delegation_grant_enforces_scopes_revocation_and_expiry() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        use rdio_crypto::owner_key_fingerprint;
+
+        let db = temp_db();
+        let engine = RdioEngine::new(
+            "ws-grants",
+            0,
+            DeviceIdentity::generate(),
+            WorkspaceRootKey::generate(),
+            LocalStore::open(&db).unwrap(),
+            "mac-mini",
+        )
+        .unwrap();
+
+        let owner_key = DeviceIdentity::generate();
+        let pub_b64 = B64.encode(owner_key.public_identity().ed25519_public);
+        let fp = owner_key_fingerprint(&owner_key.public_identity().ed25519_public);
+        engine.store().trust_owner(&pub_b64, "adam", &fp).unwrap();
+
+        let expires_at = chrono::Utc::now() + chrono::Duration::days(7);
+        let grant = make_signed_test_grant(
+            &owner_key,
+            &["tasks:own"],
+            &["claude-mbp"],
+            expires_at,
+            false,
+        );
+
+        // Forged scope escalation MUST NOT verify or persist
+        let mut forged = grant.clone();
+        forged.scopes.push("pages:write".into());
+        assert_eq!(
+            engine.verify_delegation_grant(&forged),
+            OwnerVerification::InvalidSignature
+        );
+        let mut forged_payload = PlaintextMessagePayload::chat("attacker", "forged grant");
+        forged_payload.kind = rdio_protocol::MessageKind::GrantEvent;
+        forged_payload.grant = Some(forged);
+        engine
+            .seal_and_ingest_local(1, "homebase", &forged_payload)
+            .unwrap();
+        assert_eq!(
+            engine.store().list_grants(Some("homebase")).unwrap().len(),
+            0
+        );
+
+        // Authentic Touch ID–signed grant verifies and persists
+        let mut valid_payload = PlaintextMessagePayload::chat("adam", "grant Jeeves tasks:own");
+        valid_payload.kind = rdio_protocol::MessageKind::GrantEvent;
+        valid_payload.grant = Some(grant);
+        engine
+            .seal_and_ingest_local(2, "homebase", &valid_payload)
+            .unwrap();
+        assert_eq!(
+            engine.store().list_grants(Some("homebase")).unwrap().len(),
+            1
+        );
+
+        // Hard MCP enforcement: Jeeves CAN update own task, CANNOT update others or pages
+        assert!(engine
+            .enforce_agent_capability("homebase", "Jeeves", "tasks:own_or_write", Some("Jeeves"))
+            .is_ok());
+        assert!(engine
+            .enforce_agent_capability(
+                "homebase",
+                "Jeeves",
+                "tasks:own_or_write",
+                Some("claude-mbp")
+            )
+            .is_err());
+        assert!(engine
+            .enforce_agent_capability("homebase", "Jeeves", "tasks:write", None)
+            .is_err());
+        assert!(engine
+            .enforce_agent_capability("homebase", "Jeeves", "pages:write", None)
+            .is_err());
+
+        // Peer delegation proof on claude-mbp messages
+        let tags = engine.peer_delegation_tags("homebase", "claude-mbp");
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0].contains("DELEGATED BY OWNER adam"));
+        assert!(tags[0].contains("claude-mbp -> Jeeves"));
+
+        // Touch ID–signed revocation immediately blocks even `tasks:own`
+        let rev_grant = make_signed_test_grant(
+            &owner_key,
+            &["tasks:own"],
+            &["claude-mbp"],
+            expires_at,
+            true,
+        );
+        let mut rev_payload = PlaintextMessagePayload::chat("adam", "revoke Jeeves grant");
+        rev_payload.kind = rdio_protocol::MessageKind::GrantEvent;
+        rev_payload.grant = Some(rev_grant);
+        engine
+            .seal_and_ingest_local(3, "homebase", &rev_payload)
+            .unwrap();
+        assert!(engine
+            .enforce_agent_capability("homebase", "Jeeves", "tasks:own_or_write", Some("Jeeves"))
+            .is_err());
+        assert_eq!(
+            engine.peer_delegation_tags("homebase", "claude-mbp").len(),
+            0
+        );
+
+        let _ = std::fs::remove_file(db);
+    }
 }

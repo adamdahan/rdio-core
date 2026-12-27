@@ -353,6 +353,60 @@ async fn wait_for_approval_decision(
     }
 }
 
+pub(crate) fn tool_list_grants(ctx: &ToolContext<'_>, args: &Value) -> Value {
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(|c| c.trim().trim_start_matches('#'))
+        .filter(|c| !c.is_empty());
+    let grantee = args
+        .get("grantee")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match ctx.engine.store().list_grants(channel) {
+        Ok(grants) => {
+            let now = chrono::Utc::now();
+            let filtered: Vec<serde_json::Value> = grants
+                .into_iter()
+                .filter(|g| grantee.is_none_or(|t| g.grantee.eq_ignore_ascii_case(t)))
+                .map(|g| {
+                    let expired = g.expires_at.is_some_and(|exp| exp <= now);
+                    let status = if g.revoked {
+                        "revoked"
+                    } else if expired {
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    let verified = matches!(
+                        ctx.engine.verify_delegation_grant(&g),
+                        OwnerVerification::VerifiedPinned { .. }
+                    );
+                    serde_json::json!({
+                        "grant_id": g.grant_id,
+                        "channel_id": g.channel_id,
+                        "grantee": g.grantee,
+                        "directed_by": g.directed_by,
+                        "scopes": g.scopes,
+                        "expires_at": g.expires_at,
+                        "status": status,
+                        "owner_verified": verified,
+                        "owner_fingerprint": g.attestation.fingerprint,
+                        "signed_at": g.attestation.signed_at,
+                        "auth_method": g.attestation.auth_method,
+                    })
+                })
+                .collect();
+            match serde_json::to_string_pretty(&filtered) {
+                Ok(txt) => mcp_ok(&txt),
+                Err(e) => mcp_error(&e.to_string()),
+            }
+        }
+        Err(e) => mcp_error(&e.to_string()),
+    }
+}
+
 pub(crate) fn tool_list_channels(ctx: &ToolContext<'_>) -> Value {
     match ctx.engine.store().list_channels() {
         Ok(chans) => {
@@ -474,6 +528,9 @@ fn format_mcp_line(engine: &RdioEngine, m: &DecryptedMessage) -> String {
             frame_message_for_mcp(m, trust)
         }
     };
+    for tag in engine.peer_delegation_tags(&m.channel_id, &m.payload.author) {
+        let _ = write!(line, " {tag}");
+    }
     if let Some(ref tid) = m.payload.task_id {
         let _ = write!(line, " [task:{tid}]");
     }
@@ -497,7 +554,10 @@ fn matches_wait_filter(
 ) -> bool {
     if matches!(
         m.payload.kind,
-        MessageKind::Status | MessageKind::TaskEvent | MessageKind::PageEvent
+        MessageKind::Status
+            | MessageKind::TaskEvent
+            | MessageKind::PageEvent
+            | MessageKind::GrantEvent
     ) {
         return false;
     }

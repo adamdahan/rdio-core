@@ -6,7 +6,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use rdio_crypto::DevicePublicIdentity;
 use rdio_protocol::{
-    DecryptedMessage, PageRecord, PlaintextMessagePayload, TaskRecord, TaskStatus,
+    DecryptedMessage, DelegationGrant, PageRecord, PlaintextMessagePayload, TaskRecord, TaskStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,17 @@ impl LocalStore {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS delegation_grants (
+                grant_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                grantee TEXT NOT NULL,
+                grant_json TEXT NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_grants_channel_grantee
+                ON delegation_grants(channel_id, grantee);
             CREATE INDEX IF NOT EXISTS idx_pages_channel_updated
                 ON pages(channel_id, updated_at);
 
@@ -636,6 +647,72 @@ impl LocalStore {
             .map_err(StoreError::from)
     }
 
+    /// Persists a cryptographically verified `DelegationGrant` (or revocation tombstone).
+    pub fn upsert_grant(&self, grant: &DelegationGrant) -> Result<(), StoreError> {
+        let grant_json = serde_json::to_string(grant)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO delegation_grants (grant_id, channel_id, grantee, grant_json, revoked, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(grant_id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                grantee = excluded.grantee,
+                grant_json = excluded.grant_json,
+                revoked = excluded.revoked,
+                updated_at = excluded.updated_at",
+            params![
+                grant.grant_id,
+                grant.channel_id,
+                grant.grantee.trim().to_ascii_lowercase(),
+                grant_json,
+                i64::from(grant.revoked),
+                grant.attestation.signed_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all verified delegation grants (across all channels or filtered to one channel).
+    pub fn list_grants(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Vec<DelegationGrant>, StoreError> {
+        let conn = self.lock()?;
+        if let Some(ch) = channel_id {
+            let mut stmt = conn.prepare(
+                "SELECT grant_json FROM delegation_grants
+                 WHERE lower(channel_id) = lower(?1)
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![ch], parse_grant_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        } else {
+            let mut stmt =
+                conn.prepare("SELECT grant_json FROM delegation_grants ORDER BY updated_at DESC")?;
+            let rows = stmt.query_map([], parse_grant_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        }
+    }
+
+    /// Lists all verified delegation grants for a specific `(channel_id, grantee)`.
+    pub fn list_grants_for_agent(
+        &self,
+        channel_id: &str,
+        grantee: &str,
+    ) -> Result<Vec<DelegationGrant>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT grant_json FROM delegation_grants
+             WHERE lower(channel_id) = lower(?1) AND lower(grantee) = lower(?2)
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![channel_id, grantee.trim()], parse_grant_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Removes a single decrypted message from the local cache.
     pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
@@ -744,6 +821,13 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
+}
+
+fn parse_grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DelegationGrant> {
+    let raw: String = row.get(0)?;
+    serde_json::from_str(&raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
 }
 
 fn parse_trusted_owner_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedOwnerRecord> {

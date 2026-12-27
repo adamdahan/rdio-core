@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::error::CryptoError;
 
 const OWNER_DOMAIN: &[u8] = b"rdio-owner-v1\0";
+const GRANT_DOMAIN: &[u8] = b"rdio-grant-v1\0";
 const OWNER_FP_DOMAIN: &[u8] = b"rdio-owner-fp-v1\0";
 
 fn push_field(buf: &mut Vec<u8>, s: &str) {
@@ -50,6 +51,54 @@ pub fn owner_signing_payload(
     push_field(&mut out, author);
     push_field(&mut out, body);
     push_field(&mut out, command.unwrap_or(""));
+    push_field(&mut out, signed_at_rfc3339);
+    out
+}
+
+/// Builds the domain-separated, length-prefixed canonical bytes for a Touch ID–signed
+/// `DelegationGrant` (`rdio-grant-v1`).
+///
+/// Sorts `directed_by` and `scopes` canonically so signature verification is deterministic
+/// and any scope escalation, grantee swap, or channel transplant is rejected.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn grant_signing_payload(
+    workspace_id: &str,
+    channel_id: &str,
+    grant_id: &str,
+    grantee: &str,
+    directed_by: &[String],
+    scopes: &[String],
+    expires_at_rfc3339: Option<&str>,
+    revoked: bool,
+    signed_at_rfc3339: &str,
+) -> Vec<u8> {
+    let mut dirs: Vec<String> = directed_by
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+
+    let mut sc: Vec<String> = scopes
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sc.sort();
+    sc.dedup();
+
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(GRANT_DOMAIN);
+    push_field(&mut out, workspace_id);
+    push_field(&mut out, channel_id);
+    push_field(&mut out, grant_id);
+    push_field(&mut out, &grantee.trim().to_ascii_lowercase());
+    push_field(&mut out, &dirs.join(","));
+    push_field(&mut out, &sc.join(","));
+    push_field(&mut out, expires_at_rfc3339.unwrap_or(""));
+    push_field(&mut out, if revoked { "1" } else { "0" });
     push_field(&mut out, signed_at_rfc3339);
     out
 }

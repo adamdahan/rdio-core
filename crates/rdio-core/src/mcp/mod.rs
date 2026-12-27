@@ -152,6 +152,7 @@ async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
         "post_message" => messaging::tool_post_message(&ctx, &args).await,
         "set_mascot" => messaging::tool_set_mascot(&ctx, &args).await,
         "request_approval" => messaging::tool_request_approval(&ctx, &args).await,
+        "list_grants" => messaging::tool_list_grants(&ctx, &args),
         "list_channels" => messaging::tool_list_channels(&ctx),
         "clear_channel" => messaging::tool_clear_or_delete(&ctx, &args, false).await,
         "delete_channel" => messaging::tool_clear_or_delete(&ctx, &args, true).await,

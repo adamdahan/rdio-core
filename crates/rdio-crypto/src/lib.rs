@@ -18,7 +18,8 @@ pub use keys::{
     WorkspaceRootKey,
 };
 pub use owner::{
-    decode_owner_pubkey, owner_key_fingerprint, owner_signing_payload, verify_owner_signature,
+    decode_owner_pubkey, grant_signing_payload, owner_key_fingerprint, owner_signing_payload,
+    verify_owner_signature,
 };
 pub use pairing::{
     compute_safety_number, create_channel_key_grant, create_pairing_bundle, open_channel_key_grant,

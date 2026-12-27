@@ -27,6 +27,13 @@ pub(crate) async fn tool_upload_file(ctx: &ToolContext<'_>, args: &Value) -> Val
         .trim()
         .trim_start_matches('#');
 
+    if let Err(denied) = ctx
+        .engine
+        .enforce_agent_capability(channel, author, "files:share", None)
+    {
+        return mcp_error(&denied);
+    }
+
     let (raw_bytes, derived_name) = match read_upload_bytes(args) {
         Ok(v) => v,
         Err(msg) => return mcp_error(&msg),
