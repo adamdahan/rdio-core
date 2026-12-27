@@ -315,7 +315,10 @@ impl LocalStore {
     /// Removes all locally cached decrypted messages and tasks for a channel when cleared or deleted.
     pub fn delete_channel(&self, channel_id: &str) -> Result<u64, StoreError> {
         let conn = self.lock()?;
-        let _ = conn.execute("DELETE FROM tasks WHERE channel_id = ?1", params![channel_id]);
+        let _ = conn.execute(
+            "DELETE FROM tasks WHERE channel_id = ?1",
+            params![channel_id],
+        );
         let deleted = conn.execute(
             "DELETE FROM messages WHERE channel_id = ?1",
             params![channel_id],
@@ -387,7 +390,8 @@ impl LocalStore {
                  ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map(params![ch], parse_task_row)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
         } else {
             let mut stmt = conn.prepare(
                 "SELECT task_id, channel_id, title, status, assignee,
@@ -396,7 +400,8 @@ impl LocalStore {
                  ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], parse_task_row)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
         }
     }
 

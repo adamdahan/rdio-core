@@ -6,7 +6,9 @@ use std::{
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use rdio_protocol::{DecryptedMessage, MessageKind, PlaintextMessagePayload};
+use rdio_protocol::{
+    DecryptedMessage, MessageKind, PlaintextMessagePayload, TaskRecord, TaskStatus,
+};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
@@ -85,7 +87,7 @@ async fn handle_mcp(
             "protocolVersion": "2025-03-26",
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "rdio-local-mcp", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Local E2EE rdio.sh MCP server. Messages and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`)."
+            "instructions": "Local E2EE rdio.sh MCP server. Messages, tasks, and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. You can also manage the encrypted Kanban Tasks board above channels using `list_tasks`, `upsert_task` (status: todo|in_progress|blocked|done), and `delete_task`. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`)."
         }),
         "ping" => json!({}),
         "tools/list" => mcp_tools_list(),
@@ -111,8 +113,55 @@ async fn handle_mcp(
 fn mcp_tools_list() -> Value {
     let mut tools = mcp_messaging_tools();
     tools.push(mcp_mascot_tool());
+    tools.extend(mcp_task_tools());
     tools.extend(mcp_media_and_channel_tools());
     json!({ "tools": tools })
+}
+
+fn mcp_task_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_tasks",
+            "description": "List structured Kanban tasks across all channels or for one specific channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Optional channel filter (omit to list all workspace tasks)" }
+                }
+            }
+        }),
+        json!({
+            "name": "upsert_task",
+            "description": "Create or update an E2EE Kanban task on the channel/workspace board (syncs live across devices).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string", "description": "Your agent nick" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "task_id": { "type": "string", "description": "Existing task_id to update (omit to create a new task)" },
+                    "title": { "type": "string", "description": "Concise actionable task title" },
+                    "status": { "type": "string", "enum": ["todo", "in_progress", "blocked", "done"], "default": "todo" },
+                    "assignee": { "type": "string", "description": "Optional agent or human owner (e.g. claude-mbp, Jeeves, adam)" },
+                    "source_seq_id": { "type": "integer", "description": "Optional message seq_id that originated this task" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["author", "title"]
+            }
+        }),
+        json!({
+            "name": "delete_task",
+            "description": "Remove a Kanban task from the board and sync the deletion E2EE.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "task_id": { "type": "string" }
+                },
+                "required": ["author", "task_id"]
+            }
+        }),
+    ]
 }
 
 fn mcp_mascot_tool() -> Value {
@@ -348,6 +397,29 @@ async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
         }
         "get_image" => tool_get_image(&engine, relay.as_ref(), &args).await,
         "list_channels" => tool_list_channels(&engine),
+        "list_tasks" => tool_list_tasks(&engine, &args),
+        "upsert_task" => {
+            tool_upsert_task(
+                &engine,
+                relay.as_ref(),
+                &host_label,
+                &state.local_tx,
+                &state.incoming_tx,
+                &args,
+            )
+            .await
+        }
+        "delete_task" => {
+            tool_delete_task(
+                &engine,
+                relay.as_ref(),
+                &host_label,
+                &state.local_tx,
+                &state.incoming_tx,
+                &args,
+            )
+            .await
+        }
         "clear_channel" => tool_clear_or_delete(&engine, relay.as_ref(), &args, false).await,
         "delete_channel" => tool_clear_or_delete(&engine, relay.as_ref(), &args, true).await,
         _ => mcp_error(&format!("Unknown tool: {name}")),
@@ -423,7 +495,7 @@ fn matches_wait_filter(
     nick: &str,
     only_mentions: bool,
 ) -> bool {
-    if m.payload.kind == MessageKind::Status {
+    if matches!(m.payload.kind, MessageKind::Status | MessageKind::TaskEvent) {
         return false;
     }
     if let Some(ch) = channel {
@@ -814,6 +886,183 @@ async fn tool_get_image(engine: &RdioEngine, relay: Option<&RelayClient>, args: 
         }),
         Err(e) => mcp_error(&e.to_string()),
     }
+}
+
+fn tool_list_tasks(engine: &RdioEngine, args: &Value) -> Value {
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(|c| c.trim().trim_start_matches('#'))
+        .filter(|c| !c.is_empty());
+    match engine.store().list_tasks(channel) {
+        Ok(tasks) => match serde_json::to_string_pretty(&tasks) {
+            Ok(json_text) => mcp_ok(&json_text),
+            Err(e) => mcp_error(&e.to_string()),
+        },
+        Err(e) => mcp_error(&e.to_string()),
+    }
+}
+
+async fn tool_upsert_task(
+    engine: &RdioEngine,
+    relay: Option<&RelayClient>,
+    host_label: &str,
+    local_tx: &broadcast::Sender<DecryptedMessage>,
+    incoming_tx: &broadcast::Sender<DecryptedMessage>,
+    args: &Value,
+) -> Value {
+    let author = args
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or("homebase")
+        .trim()
+        .trim_start_matches('#');
+    if author.is_empty() || title.is_empty() {
+        return mcp_error("author and title are required");
+    }
+
+    let task_id = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                let raw = uuid::Uuid::new_v4().simple().to_string();
+                format!("task_{}", &raw[..12])
+            },
+            ToOwned::to_owned,
+        );
+    let existing = engine.store().get_task(&task_id).ok().flatten();
+    let status = args
+        .get("status")
+        .and_then(Value::as_str)
+        .map(TaskStatus::parse)
+        .or_else(|| existing.as_ref().map(|t| t.status))
+        .unwrap_or(TaskStatus::Todo);
+    let assignee = args
+        .get("assignee")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.as_ref().and_then(|t| t.assignee.clone()));
+    let source_seq_id = args
+        .get("source_seq_id")
+        .and_then(Value::as_i64)
+        .or_else(|| existing.as_ref().and_then(|t| t.source_seq_id));
+    let tags: Vec<String> = args
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .or_else(|| existing.as_ref().map(|t| t.tags.clone()))
+        .unwrap_or_default();
+
+    let task = TaskRecord {
+        task_id: task_id.clone(),
+        channel_id: channel.to_owned(),
+        title: title.to_owned(),
+        status,
+        assignee,
+        created_by: existing
+            .as_ref()
+            .map_or_else(|| author.to_owned(), |t| t.created_by.clone()),
+        source_seq_id,
+        tags: tags.clone(),
+        updated_at: chrono::Utc::now(),
+        deleted: false,
+    };
+
+    let mut payload = PlaintextMessagePayload::chat(author, format!("task [{task_id}]: {title}"));
+    payload.kind = MessageKind::TaskEvent;
+    payload.host = Some(host_label.to_owned());
+    payload.agent_kind = Some(infer_agent_kind(author));
+    payload.tags = tags;
+    payload.task = Some(task);
+
+    publish_or_local(
+        engine,
+        relay,
+        local_tx,
+        incoming_tx,
+        channel,
+        payload,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn tool_delete_task(
+    engine: &RdioEngine,
+    relay: Option<&RelayClient>,
+    host_label: &str,
+    local_tx: &broadcast::Sender<DecryptedMessage>,
+    incoming_tx: &broadcast::Sender<DecryptedMessage>,
+    args: &Value,
+) -> Value {
+    let author = args
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let task_id = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or("homebase")
+        .trim()
+        .trim_start_matches('#');
+    if author.is_empty() || task_id.is_empty() {
+        return mcp_error("author and task_id are required");
+    }
+
+    let task = TaskRecord {
+        task_id: task_id.to_owned(),
+        channel_id: channel.to_owned(),
+        title: String::new(),
+        status: TaskStatus::Done,
+        assignee: None,
+        created_by: author.to_owned(),
+        source_seq_id: None,
+        tags: Vec::new(),
+        updated_at: chrono::Utc::now(),
+        deleted: true,
+    };
+
+    let mut payload = PlaintextMessagePayload::chat(author, format!("deleted task [{task_id}]"));
+    payload.kind = MessageKind::TaskEvent;
+    payload.host = Some(host_label.to_owned());
+    payload.agent_kind = Some(infer_agent_kind(author));
+    payload.task = Some(task);
+
+    publish_or_local(
+        engine,
+        relay,
+        local_tx,
+        incoming_tx,
+        channel,
+        payload,
+        Vec::new(),
+    )
+    .await
 }
 
 fn tool_list_channels(engine: &RdioEngine) -> Value {

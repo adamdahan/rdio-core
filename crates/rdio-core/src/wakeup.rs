@@ -27,7 +27,10 @@ pub enum WakeupTarget {
 
 /// Decides whether an incoming decrypted message should wake the local agent (prevents echo loops).
 pub fn should_wake(msg: &DecryptedMessage, local_nick: &str, only_mentions: bool) -> bool {
-    if matches!(msg.payload.kind, MessageKind::Status | MessageKind::TaskEvent) {
+    if matches!(
+        msg.payload.kind,
+        MessageKind::Status | MessageKind::TaskEvent
+    ) {
         return false;
     }
     let author = msg.payload.author.trim();
