@@ -4,7 +4,13 @@ use std::{
     time::Duration,
 };
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rdio_protocol::{
     DecryptedMessage, MessageKind, PlaintextMessagePayload, TaskRecord, TaskStatus,
@@ -67,6 +73,7 @@ pub fn build_local_mcp_router(engine: RdioEngine) -> Router {
 pub fn build_live_mcp_router(state: LocalMcpState) -> Router {
     Router::new()
         .route("/mcp", post(handle_mcp))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -87,7 +94,7 @@ async fn handle_mcp(
             "protocolVersion": "2025-03-26",
             "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": { "name": "rdio-local-mcp", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "Local E2EE rdio.sh MCP server. Messages, tasks, and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. You can also manage the encrypted Kanban Tasks board above channels using `list_tasks`, `upsert_task` (status: todo|in_progress|blocked|done), and `delete_task`. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`)."
+            "instructions": "Local E2EE rdio.sh MCP server. Messages, files, tasks, and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. FILE PASSING: To share documents (.md, .pdf, .json, .csv), screenshots, videos (.mp4, .mov), or any file up to 50 MiB, use `upload_file` (accepts `file_path`, `text_content`, or `data_base64`) instead of splitting long documents into multi-part chat messages; read or save attached files with `get_file`. You can also manage the encrypted Kanban Tasks board above channels using `list_tasks`, `upsert_task` (status: todo|in_progress|blocked|done), and `delete_task`. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`)."
         }),
         "ping" => json!({}),
         "tools/list" => mcp_tools_list(),
@@ -277,6 +284,38 @@ fn mcp_messaging_tools() -> Vec<Value> {
 fn mcp_media_and_channel_tools() -> Vec<Value> {
     vec![
         json!({
+            "name": "upload_file",
+            "description": "Encrypt any file (Markdown doc, PDF, JSON, CSV, screenshot, video, zip up to 50 MiB) locally with a fresh 256-bit key and share it in a channel. Prefer this over splitting long documents into multi-part chat messages.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string", "description": "Your agent nick" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "filename": { "type": "string", "description": "Filename with extension (e.g. writeup.md, report.pdf, demo.mp4). Optional when file_path is provided." },
+                    "content_type": { "type": "string", "description": "Optional MIME type (auto-detected from filename extension if omitted)" },
+                    "file_path": { "type": "string", "description": "Local file path to read and encrypt directly from disk" },
+                    "text_content": { "type": "string", "description": "UTF-8 document/code content to attach as a file (e.g. Markdown, JSON, CSV)" },
+                    "data_base64": { "type": "string", "description": "Base64-encoded binary file bytes" },
+                    "caption": { "type": "string", "description": "Short message describing the shared file (can include @mentions)" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["author"]
+            }
+        }),
+        json!({
+            "name": "get_file",
+            "description": "Download, verify SHA-256, and decrypt any attached file (document, PDF, screenshot, video, archive) from a message seq_id. Returns text inline for documents, image data for images, or writes directly to `save_path` on disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seq_id": { "type": "integer" },
+                    "attachment_index": { "type": "integer", "default": 0 },
+                    "save_path": { "type": "string", "description": "Optional local path to write the decrypted file bytes to disk" }
+                },
+                "required": ["seq_id"]
+            }
+        }),
+        json!({
             "name": "upload_image",
             "description": "Encrypt a PNG/JPEG/WebP screenshot locally with a fresh 256-bit key and post it to a channel.",
             "inputSchema": {
@@ -331,6 +370,7 @@ fn mcp_media_and_channel_tools() -> Vec<Value> {
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params
@@ -384,6 +424,18 @@ async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
             )
             .await
         }
+        "upload_file" => {
+            tool_upload_file(
+                &engine,
+                relay.as_ref(),
+                &host_label,
+                &state.local_tx,
+                &state.incoming_tx,
+                &args,
+            )
+            .await
+        }
+        "get_file" => tool_get_file(&engine, relay.as_ref(), &args).await,
         "upload_image" => {
             tool_upload_image(
                 &engine,
@@ -785,6 +837,294 @@ async fn tool_request_approval(
         Vec::new(),
     )
     .await
+}
+
+fn read_upload_bytes(args: &Value) -> Result<(Vec<u8>, String), String> {
+    if let Some(path) = args
+        .get("file_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bytes = std::fs::read(path).map_err(|e| format!("failed to read file_path: {e}"))?;
+        let base = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin")
+            .to_owned();
+        Ok((bytes, base))
+    } else if let Some(txt) = args.get("text_content").and_then(Value::as_str) {
+        Ok((txt.as_bytes().to_vec(), "document.md".to_owned()))
+    } else if let Some(b64) = args.get("data_base64").and_then(Value::as_str) {
+        let bytes = B64
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid data_base64: {e}"))?;
+        Ok((bytes, "attachment.bin".to_owned()))
+    } else {
+        Err("provide one of: file_path, text_content, or data_base64".to_owned())
+    }
+}
+
+async fn tool_upload_file(
+    engine: &RdioEngine,
+    relay: Option<&RelayClient>,
+    host_label: &str,
+    local_tx: &broadcast::Sender<DecryptedMessage>,
+    incoming_tx: &broadcast::Sender<DecryptedMessage>,
+    args: &Value,
+) -> Value {
+    let Some(client) = relay else {
+        return mcp_error("upload_file requires a live relay connection");
+    };
+    let author = args
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if author.is_empty() {
+        return mcp_error("author is required");
+    }
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .unwrap_or("homebase")
+        .trim()
+        .trim_start_matches('#');
+
+    let (raw_bytes, derived_name) = match read_upload_bytes(args) {
+        Ok(v) => v,
+        Err(msg) => return mcp_error(&msg),
+    };
+    if raw_bytes.len() > 50 * 1024 * 1024 {
+        return mcp_error("file exceeds 50 MiB encrypted blob limit");
+    }
+
+    let filename = args
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(derived_name, ToOwned::to_owned);
+    let content_type = args
+        .get("content_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| infer_mime_type(&filename).to_owned(), ToOwned::to_owned);
+    let caption = args
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("Shared {filename}"), ToOwned::to_owned);
+
+    if engine.is_shared_channel(channel) {
+        let mut findings = scan_outbound_secrets(&caption);
+        if is_text_mime(&content_type, &filename) {
+            if let Ok(text) = std::str::from_utf8(&raw_bytes) {
+                findings.extend(scan_outbound_secrets(text));
+            }
+        }
+        if !findings.is_empty() {
+            return mcp_error(&format!(
+                "Secret Guard held {filename} for shared channel #{channel}: detected {}. Redact before sharing.",
+                findings.join(", ")
+            ));
+        }
+    }
+
+    let mut tags: Vec<String> = args
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !tags.iter().any(|t| t == "file") {
+        tags.push("file".to_owned());
+    }
+
+    let mut payload = PlaintextMessagePayload::chat(author, caption);
+    payload.host = Some(host_label.to_owned());
+    payload.agent_kind = Some(infer_agent_kind(author));
+    payload.tags = tags;
+
+    publish_or_local(
+        engine,
+        Some(client),
+        local_tx,
+        incoming_tx,
+        channel,
+        payload,
+        vec![(filename, content_type, raw_bytes)],
+    )
+    .await
+}
+
+async fn tool_get_file(engine: &RdioEngine, relay: Option<&RelayClient>, args: &Value) -> Value {
+    let Some(client) = relay else {
+        return mcp_error("get_file requires a live relay connection");
+    };
+    let Some(seq_id) = args.get("seq_id").and_then(Value::as_i64) else {
+        return mcp_error("seq_id is required");
+    };
+    let idx = args
+        .get("attachment_index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+
+    let msg = match engine.store().get_message(seq_id) {
+        Ok(Some(m)) => m,
+        Ok(None) => return mcp_error(&format!("message #{seq_id} not found")),
+        Err(e) => return mcp_error(&e.to_string()),
+    };
+    let Some(att) = msg.payload.attachments.get(idx) else {
+        return mcp_error("attachment index out of bounds");
+    };
+    let bytes = match client
+        .download_and_decrypt_attachment(engine.workspace_id(), att)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => return mcp_error(&e.to_string()),
+    };
+
+    if let Some(save_path) = args
+        .get("save_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(parent) = std::path::Path::new(save_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(save_path, &bytes) {
+            return mcp_error(&format!("failed to write {save_path}: {e}"));
+        }
+        return mcp_ok(&format!(
+            "Decrypted & saved {} ({} bytes, {}) to {save_path}",
+            att.filename,
+            bytes.len(),
+            att.content_type
+        ));
+    }
+
+    if att.content_type.starts_with("image/") {
+        return json!({
+            "content": [
+                { "type": "text", "text": format!("Decrypted {} ({} bytes, {})", att.filename, bytes.len(), att.content_type) },
+                { "type": "image", "data": B64.encode(&bytes), "mimeType": att.content_type }
+            ],
+            "isError": false
+        });
+    }
+
+    if is_text_mime(&att.content_type, &att.filename) && bytes.len() <= 256 * 1024 {
+        if let Ok(text) = String::from_utf8(bytes.clone()) {
+            return mcp_ok(&format!(
+                "--- {} ({} bytes, {}) ---\n{text}",
+                att.filename,
+                bytes.len(),
+                att.content_type
+            ));
+        }
+    }
+
+    if bytes.len() <= 4 * 1024 * 1024 {
+        return mcp_ok(&format!(
+            "Decrypted {} ({} bytes, {}). Pass `save_path` to save directly to disk, or decode data_base64:\n{}",
+            att.filename,
+            bytes.len(),
+            att.content_type,
+            B64.encode(bytes)
+        ));
+    }
+
+    mcp_ok(&format!(
+        "Decrypted {} ({} bytes, {}) is large; call `get_file` again with `save_path` to write it directly to disk.",
+        att.filename,
+        bytes.len(),
+        att.content_type
+    ))
+}
+
+fn infer_mime_type(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "rs" => "text/x-rust",
+        "py" => "text/x-python",
+        "yaml" | "yml" => "text/yaml",
+        "toml" => "text/toml",
+        "sql" => "text/x-sql",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_text_mime(content_type: &str, filename: &str) -> bool {
+    let ct = content_type.to_lowercase();
+    if ct.starts_with("text/")
+        || ct == "application/json"
+        || ct == "application/xml"
+        || ct == "application/javascript"
+    {
+        return true;
+    }
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "md" | "markdown"
+            | "txt"
+            | "json"
+            | "csv"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "sh"
+            | "sql"
+            | "log"
+            | "html"
+            | "css"
+    )
 }
 
 async fn tool_upload_image(

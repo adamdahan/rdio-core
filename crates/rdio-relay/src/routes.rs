@@ -4,7 +4,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{
@@ -32,7 +32,7 @@ use crate::{
     hub::WorkspaceHub,
 };
 
-const MAX_BLOB_BYTES: usize = 12 * 1024 * 1024; // 12 MiB max encrypted blob
+const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024; // 50 MiB max encrypted blob
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/workspaces/{workspace_id}/blobs/{blob_id}",
             get(download_blob),
         )
+        .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_BLOB_BYTES))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
