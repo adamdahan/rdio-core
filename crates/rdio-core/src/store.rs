@@ -288,9 +288,40 @@ impl LocalStore {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<DecryptedMessage>, StoreError> {
-        let clamped = limit.clamp(1, 200);
+        let clamped = limit.clamp(1, 5_000);
         let conn = self.lock()?;
         let mut out = Vec::new();
+        if after_seq <= 0 {
+            // Return the most recent `clamped` messages in chronological ascending order
+            // so active channels with >200 messages never truncate recent posts.
+            if let Some(ch) = channel_id {
+                let mut stmt = conn.prepare(
+                    "SELECT seq_id, workspace_id, channel_id, message_id,
+                            sender_device_id, key_epoch, created_at, payload_json
+                     FROM messages
+                     WHERE channel_id = ?1
+                     ORDER BY seq_id DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![ch, clamped], parse_msg_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT seq_id, workspace_id, channel_id, message_id,
+                            sender_device_id, key_epoch, created_at, payload_json
+                     FROM messages
+                     ORDER BY seq_id DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![clamped], parse_msg_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            out.reverse();
+            return Ok(out);
+        }
+
         if let Some(ch) = channel_id {
             let mut stmt = conn.prepare(
                 "SELECT seq_id, workspace_id, channel_id, message_id,
