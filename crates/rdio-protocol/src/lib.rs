@@ -45,6 +45,7 @@ pub enum MessageKind {
     ApprovalRequest,
     ApprovalDecision,
     TaskEvent,
+    PageEvent,
 }
 
 /// Kanban column status for a channel or workspace task.
@@ -98,6 +99,22 @@ pub struct TaskRecord {
     pub deleted: bool,
 }
 
+/// Collaborative Markdown page synchronized end-to-end encrypted inside `PlaintextMessagePayload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRecord {
+    pub page_id: String,
+    pub channel_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body_md: String,
+    pub updated_by: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 /// Plaintext payload serialized to JSON *before* `rdio-crypto` encryption (never sent to the relay in plaintext).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaintextMessagePayload {
@@ -132,6 +149,12 @@ pub struct PlaintextMessagePayload {
     /// Optional structured Kanban task mutation (`MessageKind::TaskEvent`), synced E2EE across devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskRecord>,
+    /// Optional task thread anchor (`task_id`) when a message is a comment/update on a specific Kanban task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Optional collaborative E2EE Markdown page mutation (`MessageKind::PageEvent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageRecord>,
 }
 
 impl PlaintextMessagePayload {
@@ -151,6 +174,8 @@ impl PlaintextMessagePayload {
             code_block: None,
             mascot: None,
             task: None,
+            task_id: None,
+            page: None,
         }
     }
 }

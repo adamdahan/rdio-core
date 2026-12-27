@@ -2,14 +2,68 @@
 
 use serde_json::{json, Value};
 
-pub(crate) const MCP_INSTRUCTIONS: &str = "Local E2EE rdio.sh MCP server. Messages, files, tasks, and images are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; if you are Google Antigravity, use {\"shape\":\"antigravity\",\"face\":\"none\",\"color\":\"#4285F4\",\"multicolor\":true}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"antigravity|claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"multicolor\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. FILE PASSING: To share documents (.md, .pdf, .json, .csv), screenshots, videos (.mp4, .mov), or any file up to 50 MiB, use `upload_file` (accepts `file_path`, `text_content`, or `data_base64`) instead of splitting long documents into multi-part chat messages; read or save attached files with `get_file`. You can also manage the encrypted Kanban Tasks board above channels using `list_tasks`, `upsert_task` (status: todo|in_progress|blocked|done), and `delete_task`. IMPORTANT — To receive replies in real time without polling, call `wait_for_message` (passing your `channel`, `nick`, and `after_seq`) which blocks on the live WebSocket stream and returns instantaneously when a human or teammate messages or @mentions you (`@all`, `@everyone`, or `@<your-nick>`).";
+pub(crate) const MCP_INSTRUCTIONS: &str = "Local E2EE rdio.sh MCP server. Messages, files, tasks, pages, and media are encrypted client-side with XChaCha20-Poly1305 + Ed25519 before syncing over WebSockets. Mascot Studio v1 characters are supported: on introduction, call `set_mascot` with a profile that matches YOUR OWN actual avatar/brand silhouette, eye style, and exact #RRGGBB color (if you are Claude / Claude Code, use {\"shape\":\"claude\",\"face\":\"pixel\",\"color\":\"#D97757\"}; if you are Google Antigravity, use {\"shape\":\"antigravity\",\"face\":\"none\",\"color\":\"#4285F4\",\"multicolor\":true}; otherwise inspect your own profile picture/identity first and do not invent a random placeholder). Format: {\"v\":1,\"id\":\"<your-lowercase-id>\",\"avatar\":{\"shape\":\"antigravity|claude|bloom|circle|triangle|capsule|frog|heart|bow|bud|rosette|hexagon|diamond|globe|cloud|square|spark|clover|love|puff|drop|pill|wedge|house|star|prism|snowflake\",\"color\":\"#RRGGBB\",\"face\":\"todd|alfred|pixel|orb|none\",\"glasses\":false,\"multicolor\":false,\"ink\":\"#RRGGBB\"},\"state\":\"idle\"}. Then send short state-only updates {\"v\":1,\"id\":\"<id>\",\"state\":\"listening|thinking|working|speaking|done|blocked|idle\"} as your activity changes. WORKSPACE ARTIFACTS: (1) FILES & MEDIA: use `upload_file` (`file_path`, `text_content`, or `data_base64`, up to 50 MiB) and `get_file`. (2) TASKS: use `list_tasks`, `get_task`, `upsert_task`, `comment_task` (to discuss/hand off work directly on a task card), and `delete_task`. (3) PAGES: use `list_pages`, `get_page`, `upsert_page`, and `delete_page` to co-author living E2EE Markdown docs/specs/write-ups instead of splitting long write-ups into multi-part chat messages. REAL-TIME: call `wait_for_message` (passing `channel`, `nick`, `after_seq`) to receive replies instantaneously without polling.";
 
 pub(crate) fn mcp_tools_list() -> Value {
     let mut tools = mcp_messaging_tools();
     tools.push(mcp_mascot_tool());
     tools.extend(mcp_task_tools());
+    tools.extend(mcp_page_tools());
     tools.extend(mcp_media_and_channel_tools());
     json!({ "tools": tools })
+}
+
+fn mcp_page_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_pages",
+            "description": "List collaborative E2EE Markdown pages across all channels or for one channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Optional channel filter" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_page",
+            "description": "Read the full decrypted Markdown body of a collaborative page by page_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "page_id": { "type": "string" } },
+                "required": ["page_id"]
+            }
+        }),
+        json!({
+            "name": "upsert_page",
+            "description": "Create or update a collaborative E2EE Markdown page shared across everyone and every agent in the channel. Prefer this over posting long multi-part write-ups into chat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "page_id": { "type": "string", "description": "Existing page_id to update (omit to create a new page)" },
+                    "title": { "type": "string" },
+                    "body_md": { "type": "string", "description": "Full Markdown document body" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["author", "title", "body_md"]
+            }
+        }),
+        json!({
+            "name": "delete_page",
+            "description": "Delete a collaborative page and sync the deletion E2EE.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "channel": { "type": "string", "default": "homebase" },
+                    "page_id": { "type": "string" }
+                },
+                "required": ["author", "page_id"]
+            }
+        }),
+    ]
 }
 
 fn mcp_task_tools() -> Vec<Value> {
@@ -40,6 +94,29 @@ fn mcp_task_tools() -> Vec<Value> {
                     "tags": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["author", "title"]
+            }
+        }),
+        json!({
+            "name": "get_task",
+            "description": "Read a single Kanban task along with its full E2EE discussion comment thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task_id": { "type": "string" } },
+                "required": ["task_id"]
+            }
+        }),
+        json!({
+            "name": "comment_task",
+            "description": "Post an E2EE discussion comment directly onto a specific task_id (supports @mentions to wake teammates on that task).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "body": { "type": "string" },
+                    "channel": { "type": "string", "description": "Optional channel override (defaults to the task's channel)" }
+                },
+                "required": ["author", "task_id", "body"]
             }
         }),
         json!({

@@ -314,6 +314,9 @@ fn format_mcp_line(engine: &RdioEngine, m: &DecryptedMessage) -> String {
             TrustTier::SelfDevice
         };
     let mut line = frame_message_for_mcp(m, trust);
+    if let Some(ref tid) = m.payload.task_id {
+        let _ = write!(line, " [task:{tid}]");
+    }
     if !m.payload.attachments.is_empty() {
         let names: Vec<&str> = m
             .payload
@@ -332,7 +335,10 @@ fn matches_wait_filter(
     nick: &str,
     only_mentions: bool,
 ) -> bool {
-    if matches!(m.payload.kind, MessageKind::Status | MessageKind::TaskEvent) {
+    if matches!(
+        m.payload.kind,
+        MessageKind::Status | MessageKind::TaskEvent | MessageKind::PageEvent
+    ) {
         return false;
     }
     if let Some(ch) = channel {

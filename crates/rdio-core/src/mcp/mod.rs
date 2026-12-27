@@ -2,6 +2,7 @@
 
 mod files;
 mod messaging;
+mod pages;
 mod schemas;
 mod tasks;
 
@@ -159,8 +160,14 @@ async fn dispatch_tool(state: &LocalMcpState, params: &Value) -> Value {
         "upload_image" => files::tool_upload_image(&ctx, &args).await,
         "get_image" => files::tool_get_image(&ctx, &args).await,
         "list_tasks" => tasks::tool_list_tasks(&ctx, &args),
+        "get_task" => tasks::tool_get_task(&ctx, &args),
         "upsert_task" => tasks::tool_upsert_task(&ctx, &args).await,
+        "comment_task" => tasks::tool_comment_task(&ctx, &args).await,
         "delete_task" => tasks::tool_delete_task(&ctx, &args).await,
+        "list_pages" => pages::tool_list_pages(&ctx, &args),
+        "get_page" => pages::tool_get_page(&ctx, &args),
+        "upsert_page" => pages::tool_upsert_page(&ctx, &args).await,
+        "delete_page" => pages::tool_delete_page(&ctx, &args).await,
         _ => mcp_error(&format!("Unknown tool: {name}")),
     }
 }

@@ -5,7 +5,9 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use rdio_crypto::DevicePublicIdentity;
-use rdio_protocol::{DecryptedMessage, PlaintextMessagePayload, TaskRecord, TaskStatus};
+use rdio_protocol::{
+    DecryptedMessage, PageRecord, PlaintextMessagePayload, TaskRecord, TaskStatus,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -136,6 +138,18 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_channel_status
                 ON tasks(channel_id, status, updated_at);
+
+            CREATE TABLE IF NOT EXISTS pages (
+                page_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body_md TEXT NOT NULL,
+                updated_by TEXT NOT NULL,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pages_channel_updated
+                ON pages(channel_id, updated_at);
             ",
         )?;
         Ok(Self {
@@ -312,11 +326,15 @@ impl LocalStore {
             .map_err(StoreError::from)
     }
 
-    /// Removes all locally cached decrypted messages and tasks for a channel when cleared or deleted.
+    /// Removes all locally cached decrypted messages, tasks, and pages for a channel when cleared or deleted.
     pub fn delete_channel(&self, channel_id: &str) -> Result<u64, StoreError> {
         let conn = self.lock()?;
         let _ = conn.execute(
             "DELETE FROM tasks WHERE channel_id = ?1",
+            params![channel_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM pages WHERE channel_id = ?1",
             params![channel_id],
         );
         let deleted = conn.execute(
@@ -400,6 +418,98 @@ impl LocalStore {
                  ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], parse_task_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        }
+    }
+
+    /// Lists decrypted discussion comments attached to a specific `task_id`.
+    pub fn list_task_comments(&self, task_id: &str) -> Result<Vec<DecryptedMessage>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq_id, workspace_id, channel_id, message_id,
+                    sender_device_id, key_epoch, created_at, payload_json
+             FROM messages
+             ORDER BY seq_id ASC",
+        )?;
+        let rows = stmt.query_map([], parse_msg_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let msg = r?;
+            if msg.payload.task_id.as_deref() == Some(task_id) {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Inserts or updates a collaborative E2EE Markdown page in the local SQLite store.
+    pub fn upsert_page(&self, page: &PageRecord) -> Result<(), StoreError> {
+        let tags_json = serde_json::to_string(&page.tags)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO pages (
+                page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(page_id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                title = excluded.title,
+                body_md = excluded.body_md,
+                updated_by = excluded.updated_by,
+                tags_json = excluded.tags_json,
+                updated_at = excluded.updated_at",
+            params![
+                page.page_id,
+                page.channel_id,
+                page.title,
+                page.body_md,
+                page.updated_by,
+                tags_json,
+                page.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a collaborative page from the local SQLite store.
+    pub fn delete_page(&self, page_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM pages WHERE page_id = ?1", params![page_id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Fetches a single collaborative page by ID.
+    pub fn get_page(&self, page_id: &str) -> Result<Option<PageRecord>, StoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+             FROM pages WHERE page_id = ?1",
+            params![page_id],
+            parse_page_row,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Lists collaborative pages across all channels (when `channel_id` is `None`) or one channel.
+    pub fn list_pages(&self, channel_id: Option<&str>) -> Result<Vec<PageRecord>, StoreError> {
+        let conn = self.lock()?;
+        if let Some(ch) = channel_id {
+            let mut stmt = conn.prepare(
+                "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+                 FROM pages WHERE channel_id = ?1
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![ch], parse_page_row)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT page_id, channel_id, title, body_md, updated_by, tags_json, updated_at
+                 FROM pages
+                 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], parse_page_row)?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(StoreError::from)
         }
@@ -513,6 +623,24 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
+}
+
+fn parse_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageRecord> {
+    let tags_str: String = row.get(5)?;
+    let updated_str: String = row.get(6)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
+    let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+        .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc));
+    Ok(PageRecord {
+        page_id: row.get(0)?,
+        channel_id: row.get(1)?,
+        title: row.get(2)?,
+        body_md: row.get(3)?,
+        updated_by: row.get(4)?,
+        tags,
+        updated_at,
+        deleted: false,
+    })
 }
 
 fn parse_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {

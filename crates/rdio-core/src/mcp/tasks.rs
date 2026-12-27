@@ -1,9 +1,85 @@
 //! Kanban task management MCP tools (`list_tasks`, `upsert_task`, `delete_task`).
 
 use rdio_protocol::{MessageKind, PlaintextMessagePayload, TaskRecord, TaskStatus};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+use crate::policy::scan_outbound_secrets;
 
 use super::{infer_agent_kind, mcp_error, mcp_ok, publish_or_local, ToolContext};
+
+pub(crate) fn tool_get_task(ctx: &ToolContext<'_>, args: &Value) -> Value {
+    let Some(task_id) = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return mcp_error("task_id is required");
+    };
+    let task = match ctx.engine.store().get_task(task_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return mcp_error(&format!("task '{task_id}' not found")),
+        Err(e) => return mcp_error(&e.to_string()),
+    };
+    let comments = ctx
+        .engine
+        .store()
+        .list_task_comments(task_id)
+        .unwrap_or_default();
+    let doc = json!({ "task": task, "comments": comments });
+    match serde_json::to_string_pretty(&doc) {
+        Ok(txt) => mcp_ok(&txt),
+        Err(e) => mcp_error(&e.to_string()),
+    }
+}
+
+pub(crate) async fn tool_comment_task(ctx: &ToolContext<'_>, args: &Value) -> Value {
+    let author = args
+        .get("author")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let task_id = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let body = args
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if author.is_empty() || task_id.is_empty() || body.is_empty() {
+        return mcp_error("author, task_id, and body are required");
+    }
+
+    let existing = ctx.engine.store().get_task(task_id).ok().flatten();
+    let channel = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(|c| c.trim().trim_start_matches('#'))
+        .filter(|c| !c.is_empty())
+        .or_else(|| existing.as_ref().map(|t| t.channel_id.as_str()))
+        .unwrap_or("homebase");
+
+    if ctx.engine.is_shared_channel(channel) {
+        let findings = scan_outbound_secrets(body);
+        if !findings.is_empty() {
+            return mcp_error(&format!(
+                "Secret Guard held task comment in #{channel}: detected {}. Redact before posting.",
+                findings.join(", ")
+            ));
+        }
+    }
+
+    let mut payload = PlaintextMessagePayload::chat(author, body);
+    payload.host = Some(ctx.host_label.to_owned());
+    payload.agent_kind = Some(infer_agent_kind(author));
+    payload.task_id = Some(task_id.to_owned());
+    payload.tags = vec!["task".to_owned()];
+
+    publish_or_local(ctx, channel, payload, Vec::new()).await
+}
 
 pub(crate) fn tool_list_tasks(ctx: &ToolContext<'_>, args: &Value) -> Value {
     let channel = args

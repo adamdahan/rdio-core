@@ -294,6 +294,13 @@ impl RdioEngine {
                 let _ = self.store.upsert_task(task);
             }
         }
+        if let Some(ref page) = msg.payload.page {
+            if page.deleted {
+                let _ = self.store.delete_page(&page.page_id);
+            } else {
+                let _ = self.store.upsert_page(page);
+            }
+        }
         Ok(msg)
     }
 
