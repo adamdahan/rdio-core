@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>sh.rdio.dot-jeeves</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Replace with your installed rdio binary path (e.g. /usr/local/bin/rdio or ~/Developer/monorepos/rdio/target/release/rdio) -->
+        <string>/Users/REPLACE_USER/Developer/monorepos/rdio/target/release/rdio</string>
+        <string>--data-dir</string>
+        <string>/Users/REPLACE_USER/.rdio/agents/jeeves</string>
+        <string>up</string>
+        <string>--nick</string>
+        <string>Jeeves</string>
+        <string>--mcp-addr</string>
+        <string>127.0.0.1:4192</string>
+        <string>--gmail-config</string>
+        <string>/Users/REPLACE_USER/.rdio/agents/jeeves/dot-jeeves.json</string>
+        <string>--only-mentions</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- Set this via a chmod 600 plist or wrapper script reading macOS Keychain (`security find-generic-password`). Never commit real passwords. -->
+        <key>RDIO_GMAIL_APP_PASSWORD</key>
+        <string>REPLACE_WITH_16_CHAR_GMAIL_APP_PASSWORD</string>
+        <key>RUST_LOG</key>
+        <string>rdio=info,rdio_core=info</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/REPLACE_USER/.rdio/agents/jeeves/rdio.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/REPLACE_USER/.rdio/agents/jeeves/rdio.stderr.log</string>
+</dict>
+</plist>

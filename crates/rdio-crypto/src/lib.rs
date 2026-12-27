@@ -1,0 +1,199 @@
+//! Audited zero-knowledge E2EE primitives for `rdio` (`rdio.sh`).
+//!
+//! See `docs/CRYPTOGRAPHY.md` for the formal specification.
+
+pub mod envelope;
+pub mod error;
+pub mod keys;
+pub mod pairing;
+
+pub use envelope::{
+    decrypt_attachment, decrypt_message, encrypt_attachment, encrypt_message,
+    EncryptedAttachmentDescriptor, EncryptedMessageEnvelope, MessageContext, PROTOCOL_VERSION,
+};
+pub use error::CryptoError;
+pub use keys::{
+    derive_device_id, AttachmentKey, ChannelKey, DeviceIdentity, DevicePublicIdentity, EpochKey,
+    WorkspaceRootKey,
+};
+pub use pairing::{
+    compute_safety_number, create_channel_key_grant, create_pairing_bundle, open_channel_key_grant,
+    open_pairing_bundle, ChannelKeyGrant, PairingBundle, PairingRequest,
+};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_round_trip_and_aad_tamper_resistance() {
+        let sender = DeviceIdentity::generate();
+        let ws_key = WorkspaceRootKey::generate();
+        let ch_key = ws_key.derive_channel_key("ws-1", "macs", 0).unwrap();
+
+        let ctx = MessageContext {
+            workspace_id: "ws-1",
+            channel_id: "macs",
+            message_id: "msg-001",
+            sender_device_id: &sender.device_id(),
+            key_epoch: 0,
+        };
+
+        let env = encrypt_message(&ch_key, &sender, &ctx, b"hello from mac-mini").unwrap();
+        let vk = sender.public_identity().verifying_key().unwrap();
+        let pt = decrypt_message(&ch_key, &vk, &env).unwrap();
+        assert_eq!(pt, b"hello from mac-mini");
+
+        // Transplanting ciphertext to another channel MUST fail
+        let mut wrong_chan = env.clone();
+        wrong_chan.channel_id = "general".into();
+        assert!(decrypt_message(&ch_key, &vk, &wrong_chan).is_err());
+
+        // Changing workspace_id MUST fail
+        let mut wrong_ws = env.clone();
+        wrong_ws.workspace_id = "ws-2".into();
+        assert!(decrypt_message(&ch_key, &vk, &wrong_ws).is_err());
+
+        // Changing message_id MUST fail
+        let mut wrong_mid = env.clone();
+        wrong_mid.message_id = "msg-999".into();
+        assert!(decrypt_message(&ch_key, &vk, &wrong_mid).is_err());
+
+        // Forging with a different sender key MUST fail
+        let imposter = DeviceIdentity::generate();
+        let imposter_vk = imposter.public_identity().verifying_key().unwrap();
+        assert_eq!(
+            decrypt_message(&ch_key, &imposter_vk, &env),
+            Err(CryptoError::SignatureVerificationFailed)
+        );
+
+        // Wrong channel key MUST fail
+        let other_ch_key = ws_key.derive_channel_key("ws-1", "overnight", 0).unwrap();
+        assert_eq!(
+            decrypt_message(&other_ch_key, &vk, &env),
+            Err(CryptoError::DecryptionFailed)
+        );
+    }
+
+    #[test]
+    fn attachment_encryption_and_integrity_check() {
+        let png = b"\x89PNG\r\n\x1a\nfake-screenshot-bytes";
+        let (ct, desc) = encrypt_attachment("ws-1", "blob-42", png).unwrap();
+        assert_ne!(ct.as_slice(), png.as_slice());
+
+        let pt = decrypt_attachment("ws-1", "blob-42", &ct, &desc).unwrap();
+        assert_eq!(pt, png);
+
+        // Tampering with even 1 bit of ciphertext MUST fail SHA-256 check
+        let mut tampered = ct.clone();
+        tampered[0] ^= 0x01;
+        assert_eq!(
+            decrypt_attachment("ws-1", "blob-42", &tampered, &desc),
+            Err(CryptoError::IntegrityMismatch)
+        );
+
+        // Transplanting blob to a different blob_id MUST fail AAD check
+        assert_eq!(
+            decrypt_attachment("ws-1", "blob-99", &ct, &desc),
+            Err(CryptoError::DecryptionFailed)
+        );
+    }
+
+    #[test]
+    fn device_pairing_ecdh_and_symmetric_sas() {
+        let mbp = DeviceIdentity::generate();
+        let mini = DeviceIdentity::generate();
+        let ws_key = WorkspaceRootKey::generate();
+
+        // Safety numbers are symmetric on both machines
+        let sas_mbp = compute_safety_number(
+            &mbp.public_identity().ed25519_public,
+            &mini.public_identity().ed25519_public,
+        );
+        let sas_mini = compute_safety_number(
+            &mini.public_identity().ed25519_public,
+            &mbp.public_identity().ed25519_public,
+        );
+        assert_eq!(sas_mbp, sas_mini);
+        assert_eq!(sas_mbp.len(), 29); // 6*4 + 5 hyphens
+
+        let req = PairingRequest::create(&mini, "Mac mini");
+        req.verify().unwrap();
+
+        let bundle = create_pairing_bundle(&mbp, &req, "ws-alpha", 3, &ws_key).unwrap();
+        let (ws_id, epoch, unwrapped) =
+            open_pairing_bundle(&mini, &mbp.public_identity(), &bundle).unwrap();
+        assert_eq!(ws_id, "ws-alpha");
+        assert_eq!(epoch, 3);
+        assert_eq!(unwrapped.as_bytes(), ws_key.as_bytes());
+
+        // Third-party device cannot unwrap bundle
+        let eavesdropper = DeviceIdentity::generate();
+        assert!(open_pairing_bundle(&eavesdropper, &mbp.public_identity(), &bundle).is_err());
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_debug_output() {
+        let id = DeviceIdentity::generate();
+        let ws = WorkspaceRootKey::generate();
+        assert!(format!("{id:?}").contains("REDACTED"));
+        assert!(format!("{ws:?}").contains("REDACTED"));
+    }
+
+    #[test]
+    fn cross_teammate_channel_key_grant_isolates_other_channels() {
+        let adam = DeviceIdentity::generate();
+        let alex_grokbot = DeviceIdentity::generate();
+
+        // Private channel key vs independent shared channel key
+        let private_key = ChannelKey::generate();
+        let shared_key = ChannelKey::generate();
+
+        let grant = create_channel_key_grant(
+            &adam,
+            &alex_grokbot.public_identity(),
+            "ws-adam",
+            "adam-x-alex",
+            0,
+            &shared_key,
+        )
+        .unwrap();
+
+        let (ws_id, ch_id, epoch, unwrapped) =
+            open_channel_key_grant(&alex_grokbot, &adam.public_identity(), &grant).unwrap();
+        assert_eq!(ws_id, "ws-adam");
+        assert_eq!(ch_id, "adam-x-alex");
+        assert_eq!(epoch, 0);
+        assert_eq!(unwrapped.as_bytes(), shared_key.as_bytes());
+
+        // Alex's Grokbot can decrypt messages in #adam-x-alex
+        let shared_ctx = MessageContext {
+            workspace_id: "ws-adam",
+            channel_id: "adam-x-alex",
+            message_id: "m-1",
+            sender_device_id: &adam.device_id(),
+            key_epoch: 0,
+        };
+        let shared_env = encrypt_message(&shared_key, &adam, &shared_ctx, b"api spec v2").unwrap();
+        let adam_vk = adam.public_identity().verifying_key().unwrap();
+        assert_eq!(
+            decrypt_message(&unwrapped, &adam_vk, &shared_env).unwrap(),
+            b"api spec v2"
+        );
+
+        // Alex's Grokbot CANNOT decrypt Adam's private #macs channel
+        let priv_ctx = MessageContext {
+            workspace_id: "ws-adam",
+            channel_id: "macs",
+            message_id: "m-2",
+            sender_device_id: &adam.device_id(),
+            key_epoch: 0,
+        };
+        let priv_env = encrypt_message(&private_key, &adam, &priv_ctx, b"private note").unwrap();
+        assert_eq!(
+            decrypt_message(&unwrapped, &adam_vk, &priv_env),
+            Err(CryptoError::DecryptionFailed)
+        );
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "target_nick": "Jeeves",
+  "channels": ["homebase"],
+  "only_mentions": true,
+  "from_email": "rdio-wake-sender@gmail.com",
+  "to_email": "your-dot-gmail-inbox@gmail.com",
+  "subject": "RDIO_WAKE",
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "smtp_username": "rdio-wake-sender@gmail.com",
+  "password_env": "RDIO_GMAIL_APP_PASSWORD",
+  "max_retries": 4,
+  "base_backoff_ms": 500,
+  "max_autonomous_turns": 10,
+  "wakeup_policy": "autonomous"
+}

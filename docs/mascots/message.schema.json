@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mascot Studio message v1",
+  "description": "Include avatar to introduce or replace a character. Omit it only for a registered ID.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "id",
+    "state"
+  ],
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "state": {
+      "enum": [
+        "idle",
+        "listening",
+        "thinking",
+        "working",
+        "speaking",
+        "done",
+        "blocked"
+      ]
+    },
+    "avatar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shape",
+        "face",
+        "color"
+      ],
+      "properties": {
+        "shape": {
+          "enum": [
+            "bloom",
+            "circle",
+            "triangle",
+            "capsule",
+            "frog",
+            "heart",
+            "bow",
+            "bud",
+            "rosette",
+            "hexagon",
+            "diamond",
+            "claude",
+            "globe",
+            "cloud",
+            "square",
+            "spark",
+            "clover",
+            "love",
+            "puff",
+            "drop",
+            "pill",
+            "wedge",
+            "house",
+            "star",
+            "prism",
+            "snowflake"
+          ]
+        },
+        "face": {
+          "enum": [
+            "todd",
+            "alfred",
+            "pixel",
+            "orb",
+            "none",
+            "custom"
+          ]
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^#[a-fA-F0-9]{6}$"
+        },
+        "ink": {
+          "type": "string",
+          "pattern": "^#[a-fA-F0-9]{6}$"
+        },
+        "glasses": {
+          "type": "boolean"
+        },
+        "size": {
+          "type": "number",
+          "minimum": 0.55,
+          "maximum": 1.4
+        },
+        "spacing": {
+          "type": "number",
+          "minimum": 0.8,
+          "maximum": 1.35
+        },
+        "x": {
+          "type": "number",
+          "minimum": -16,
+          "maximum": 16
+        },
+        "y": {
+          "type": "number",
+          "minimum": -20,
+          "maximum": 20
+        },
+        "speed": {
+          "enum": [
+            0.5,
+            1,
+            1.5,
+            2
+          ]
+        },
+        "customEye": {
+          "type": "string",
+          "pattern": "^data:image/(png|jpeg|webp|gif|svg[+]xml);base64,[a-zA-Z0-9+/=]+$"
+        },
+        "pair": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "face": {
+            "const": "custom"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "customEye"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "customEye"
+              ]
+            },
+            {
+              "required": [
+                "pair"
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
