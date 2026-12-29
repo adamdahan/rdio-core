@@ -13,11 +13,11 @@ use std::{
     },
 };
 
-use chrono::Utc;
 use rdio_core::{
     compute_opaque_event_id, ChannelWakeupPolicy, GmailWakeDispatcher, GmailWakeupConfig,
     LocalStore, MockMailTransport, WakeDispatchOutcome, WakeEventStatus, DEFAULT_WAKE_SUBJECT,
 };
+use rdio_protocol::Timestamp;
 use rdio_protocol::{
     DecryptedMessage, MessageKind, PlaintextAttachmentRef, PlaintextMessagePayload,
 };
@@ -65,7 +65,7 @@ fn make_msg(
         message_id: message_id.to_owned(),
         sender_device_id: sender_device_id.to_owned(),
         key_epoch: 0,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         payload,
     }
 }
@@ -223,6 +223,7 @@ async fn privacy_email_contains_only_subject_and_opaque_event_id() {
         key_b64: "AAAA_ATTACHMENT_KEY_BBBB".into(),
         nonce_b64: "CCCC_NONCE_DDDD".into(),
         ciphertext_sha256_hex: "00".repeat(32),
+        recipient_wrap: None,
     });
 
     let outcome = dispatcher.route_and_dispatch(&sensitive).await.unwrap();
@@ -372,7 +373,7 @@ async fn honors_pause_circuit_breaker_and_approval_controls() {
         store.clone(),
         transport.clone(),
         paused.clone(),
-        None,
+        Some("dev-adam".into()),
     );
 
     // 1. Paused -> suppressed

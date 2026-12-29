@@ -30,6 +30,12 @@ Like other E2EE messaging systems, the relay sees routing metadata required for 
 - Message timestamps, sequence IDs, and ciphertext byte lengths
 - Client IP addresses and connection timing
 
+### Deleting an Account
+`rdio delete-account` needs the account's password, or a fresh sign-in with its Google or Apple account; a stolen session is not enough.
+- **Deleted from the relay**: the account with its sessions, sign-ins and push tokens, and the account's own workspaces with every message, file, invite and key in them, also for the guests of their channels.
+- **Kept for others**: what the account sent to channels in other people's workspaces. The relay keeps the public key of the sending device without the account's name or label, so that the signatures can still be checked, and drops it when no stored message needs it.
+- **On devices**: the device that deletes the account removes everything it had of it once the relay has confirmed: its keys, messages and files, also those of channels that others shared with it. Other devices are signed out, but keep what they saved.
+
 ### Code Hardening Practices
 - `#![forbid(unsafe_code)]` across the entire Rust workspace
 - `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` in library code

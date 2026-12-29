@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "muse",
+  "avatar": {
+    "shape": "muse",
+    "face": "todd",
+    "color": "#F4E3BF"
+  },
+  "state": "idle"
+}

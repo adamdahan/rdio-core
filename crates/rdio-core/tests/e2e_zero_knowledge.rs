@@ -22,7 +22,7 @@ use rdio_crypto::{
     compute_safety_number, create_pairing_bundle, open_pairing_bundle, PairingRequest,
     WorkspaceRootKey,
 };
-use rdio_relay::{build_router, AppState, RelayDb, WorkspaceHub};
+use rdio_relay::{build_router, AppState, RelayDb, SocialSignIn, WorkspaceHub};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -37,6 +37,7 @@ async fn full_two_device_zero_knowledge_e2e_with_encrypted_screenshot() {
     let app = build_router(AppState {
         db: relay_db,
         hub: WorkspaceHub::default(),
+        social: SocialSignIn::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -97,11 +98,21 @@ async fn full_two_device_zero_knowledge_e2e_with_encrypted_screenshot() {
 
     // Register both devices' public keys on the relay
     client
-        .register_device(&ws.workspace_id, &mbp_id.public_identity(), "MacBook Pro")
+        .register_device(
+            &ws.workspace_id,
+            &mbp_id.public_identity(),
+            "MacBook Pro",
+            rdio_protocol::DeviceKind::Mac,
+        )
         .await
         .unwrap();
     client
-        .register_device(&ws.workspace_id, &mini_id.public_identity(), "Mac mini")
+        .register_device(
+            &ws.workspace_id,
+            &mini_id.public_identity(),
+            "Mac mini",
+            rdio_protocol::DeviceKind::Mac,
+        )
         .await
         .unwrap();
 
@@ -354,6 +365,7 @@ async fn isolated_channel_share_invite_and_cross_teammate_isolation_e2e() {
     let app = build_router(AppState {
         db: relay_db,
         hub: WorkspaceHub::default(),
+        social: SocialSignIn::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -374,7 +386,12 @@ async fn isolated_channel_share_invite_and_cross_teammate_isolation_e2e() {
     let adam_id = rdio_crypto::DeviceIdentity::generate();
     let adam_ws_key = WorkspaceRootKey::generate();
     adam_client
-        .register_device(&ws.workspace_id, &adam_id.public_identity(), "mac-mini")
+        .register_device(
+            &ws.workspace_id,
+            &adam_id.public_identity(),
+            "mac-mini",
+            rdio_protocol::DeviceKind::Mac,
+        )
         .await
         .unwrap();
     let adam_engine = RdioEngine::new(
@@ -429,6 +446,17 @@ async fn isolated_channel_share_invite_and_cross_teammate_isolation_e2e() {
     let alex_id = rdio_crypto::DeviceIdentity::generate();
     let alex_pub = alex_id.public_identity();
 
+    let enroll_nonce = uuid::Uuid::new_v4().simple().to_string();
+    let enroll_exp = (rdio_protocol::Timestamp::now() + time::Duration::hours(1)).to_rfc3339();
+    let enroll_sig = rdio_crypto::sign_invite_enrollment(
+        &alex_id,
+        &invite.invite_code,
+        &invite.workspace_id,
+        &invite.channel_id,
+        "alex-grokbot",
+        &enroll_nonce,
+        &enroll_exp,
+    );
     let accepted = alex_client
         .accept_channel_invite(
             &invite.invite_code,
@@ -437,6 +465,9 @@ async fn isolated_channel_share_invite_and_cross_teammate_isolation_e2e() {
                 label: "alex-grokbot".into(),
                 ed25519_public_b64: B64.encode(alex_pub.ed25519_public),
                 x25519_public_b64: B64.encode(alex_pub.x25519_public),
+                enrollment_nonce: enroll_nonce,
+                enrollment_expires_at: enroll_exp,
+                enrollment_signature_b64: enroll_sig,
             },
         )
         .await
@@ -547,6 +578,26 @@ async fn isolated_channel_share_invite_and_cross_teammate_isolation_e2e() {
         forbidden.is_err(),
         "Alex must be blocked from #macs on relay"
     );
+
+    // Nor can Alex learn that anything was deleted there. In the shared channel, Alex's copy goes.
+    adam_client
+        .clear_channel(&ws.workspace_id, "macs")
+        .await
+        .unwrap();
+    adam_client
+        .delete_message(&ws.workspace_id, "adam-x-alex", &alex_msgs[0].message_id)
+        .await
+        .unwrap();
+    let visible = alex_client
+        .list_deletions(&ws.workspace_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].channel_id, "adam-x-alex");
+    let applied = alex_client.catch_up_deletions(&alex_engine).await.unwrap();
+    assert_eq!(applied, visible);
+    let left = alex_engine.store().list_feed_messages("adam-x-alex", 0, 50);
+    assert_eq!(left.unwrap(), []);
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);

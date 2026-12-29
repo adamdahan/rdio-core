@@ -9,6 +9,7 @@ Because `rdio` is **zero-knowledge**, the cloud relay (`rdio-relay`) never posse
 By default (`RetentionPolicy::Ephemeral`), `rdio-relay` operates as a **Signal-style ephemeral blind mailbox**:
 - **Users' own devices are the source of truth** (each machine stores decrypted history locally in its own SQLite database).
 - **`rdio-relay` buffers opaque ciphertext only while a recipient device is offline.** Once all registered devices ACK delivery over WebSocket (`WsClientFrame::Ack`), the relay **immediately hard-deletes** the ciphertext (with a fallback TTL sweeper for abandoned/lost devices).
+- **Daily totals:** the relay counts active accounts, active workspaces and stored messages per UTC day. Which accounts and workspaces were active is deleted soon after the day ends, usually within two hours, and only the three totals stay. Nothing about the content is counted, because the relay cannot read it.
 - **Self-hostable:** Anyone can run their own `rdio-relay` single binary and point the desktop app & CLI at it.
 
 Instead, every machine runs a lightweight local Rust engine (either embedded inside the **Tauri v2 desktop app** or standalone via **`rdio-cli`** on headless Linux/macOS machines):

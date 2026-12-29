@@ -4,20 +4,26 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
 };
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
+use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 
 use crate::{
     error::CryptoError,
-    keys::{hex_decode_32, hex_encode, AttachmentKey, ChannelKey, DeviceIdentity},
+    keys::{
+        hex_decode_32, hex_encode, AttachmentKey, ChannelKey, DeviceIdentity, DevicePublicIdentity,
+    },
 };
 
 pub const PROTOCOL_VERSION: u8 = 1;
 const DOMAIN_MSG_AAD: &[u8] = b"rdio.sh/v1/msg-aad";
 const DOMAIN_MSG_SIG: &[u8] = b"rdio.sh/v1/msg-sig";
 const DOMAIN_BLOB_AAD: &[u8] = b"rdio.sh/v1/blob-aad";
+const DOMAIN_DEVICE_ATT_KEY: &[u8] = b"rdio.sh/v1/device-attachment-key";
+const DOMAIN_DEVICE_ATT_AAD: &[u8] = b"rdio.sh/v1/device-attachment-aad";
 
 /// Context metadata cryptographically bound to every encrypted message envelope via AEAD AAD.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +274,159 @@ pub fn decrypt_attachment(
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
+/// Ephemeral X25519 + HKDF-SHA256 + XChaCha20-Poly1305 wrapped 1:1 attachment key so only
+/// `recipient_device_id` can unwrap and decrypt a device-only attachment even inside a multi-peer
+/// channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedAttachmentKey {
+    pub recipient_device_id: String,
+    pub ephemeral_x25519_b64: String,
+    pub nonce_b64: String,
+    pub wrapped_key_b64: String,
+}
+
+/// Wraps a base64 32-byte attachment key strictly to `recipient`'s X25519 public key.
+pub fn wrap_attachment_key_for_device(
+    workspace_id: &str,
+    blob_id: &str,
+    attachment_key_b64: &str,
+    recipient: &DevicePublicIdentity,
+) -> Result<WrappedAttachmentKey, CryptoError> {
+    let key_vec = B64
+        .decode(attachment_key_b64)
+        .map_err(|e| CryptoError::InvalidEncoding(e.to_string()))?;
+    let key_bytes: [u8; 32] =
+        key_vec
+            .try_into()
+            .map_err(|v: Vec<u8>| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: v.len(),
+            })?;
+
+    let eph_secret = EphemeralSecret::random_from_rng(OsRng);
+    let eph_public = X25519PublicKey::from(&eph_secret);
+    let shared = eph_secret.diffie_hellman(&recipient.x25519_key());
+
+    let mut wrap_key = [0u8; 32];
+    let hkdf = Hkdf::<Sha256>::new(Some(DOMAIN_DEVICE_ATT_KEY), shared.as_bytes());
+    let mut info = Vec::new();
+    push_lp(&mut info, workspace_id.as_bytes());
+    push_lp(&mut info, blob_id.as_bytes());
+    push_lp(&mut info, recipient.device_id.as_bytes());
+    push_lp(&mut info, eph_public.as_bytes());
+    hkdf.expand(&info, &mut wrap_key)
+        .map_err(|_| CryptoError::KeyDerivationFailed)?;
+
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = encode_device_att_aad(workspace_id, blob_id, &recipient.device_id);
+    let cipher = XChaCha20Poly1305::new((&wrap_key).into());
+    let wrapped = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &key_bytes,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::EncryptionFailed)?;
+
+    Ok(WrappedAttachmentKey {
+        recipient_device_id: recipient.device_id.clone(),
+        ephemeral_x25519_b64: B64.encode(eph_public.as_bytes()),
+        nonce_b64: B64.encode(nonce_bytes),
+        wrapped_key_b64: B64.encode(wrapped),
+    })
+}
+
+/// Unwraps a 1:1 device-wrapped attachment key using `recipient_identity`'s X25519 private key.
+/// Fails closed if `recipient_identity.device_id() != wrapped.recipient_device_id` or AEAD fails.
+pub fn unwrap_attachment_key_for_device(
+    workspace_id: &str,
+    blob_id: &str,
+    wrapped: &WrappedAttachmentKey,
+    recipient_identity: &DeviceIdentity,
+) -> Result<String, CryptoError> {
+    if recipient_identity.device_id() != wrapped.recipient_device_id {
+        return Err(CryptoError::DeviceIdMismatch);
+    }
+    let eph_vec = B64
+        .decode(&wrapped.ephemeral_x25519_b64)
+        .map_err(|e| CryptoError::InvalidEncoding(e.to_string()))?;
+    let eph_bytes: [u8; 32] =
+        eph_vec
+            .try_into()
+            .map_err(|v: Vec<u8>| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: v.len(),
+            })?;
+    let eph_public = X25519PublicKey::from(eph_bytes);
+
+    let nonce_vec = B64
+        .decode(&wrapped.nonce_b64)
+        .map_err(|e| CryptoError::InvalidEncoding(e.to_string()))?;
+    let nonce_bytes: [u8; 24] =
+        nonce_vec
+            .try_into()
+            .map_err(|v: Vec<u8>| CryptoError::InvalidKeyLength {
+                expected: 24,
+                actual: v.len(),
+            })?;
+
+    let wrapped_ct = B64
+        .decode(&wrapped.wrapped_key_b64)
+        .map_err(|e| CryptoError::InvalidEncoding(e.to_string()))?;
+
+    let shared = recipient_identity
+        .x25519_secret()
+        .diffie_hellman(&eph_public)
+        .to_bytes();
+    let mut wrap_key = [0u8; 32];
+    let hkdf = Hkdf::<Sha256>::new(Some(DOMAIN_DEVICE_ATT_KEY), &shared);
+    let mut info = Vec::new();
+    push_lp(&mut info, workspace_id.as_bytes());
+    push_lp(&mut info, blob_id.as_bytes());
+    push_lp(&mut info, wrapped.recipient_device_id.as_bytes());
+    push_lp(&mut info, eph_public.as_bytes());
+    hkdf.expand(&info, &mut wrap_key)
+        .map_err(|_| CryptoError::KeyDerivationFailed)?;
+
+    let aad = encode_device_att_aad(workspace_id, blob_id, &wrapped.recipient_device_id);
+    let cipher = XChaCha20Poly1305::new((&wrap_key).into());
+    let unwrapped = cipher
+        .decrypt(
+            XNonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &wrapped_ct,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::DecryptionFailed)?;
+    let key_bytes: [u8; 32] =
+        unwrapped
+            .try_into()
+            .map_err(|v: Vec<u8>| CryptoError::InvalidKeyLength {
+                expected: 32,
+                actual: v.len(),
+            })?;
+    Ok(B64.encode(key_bytes))
+}
+
+fn encode_device_att_aad(workspace_id: &str, blob_id: &str, recipient_device_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DOMAIN_DEVICE_ATT_AAD.len()
+            + 12
+            + workspace_id.len()
+            + blob_id.len()
+            + recipient_device_id.len(),
+    );
+    aad.extend_from_slice(DOMAIN_DEVICE_ATT_AAD);
+    push_lp(&mut aad, workspace_id.as_bytes());
+    push_lp(&mut aad, blob_id.as_bytes());
+    push_lp(&mut aad, recipient_device_id.as_bytes());
+    aad
+}
+
 fn build_signature_input(aad: &[u8], nonce: &[u8; 24], ciphertext: &[u8]) -> Vec<u8> {
     let aad_hash = Sha256::digest(aad);
     let ct_hash = Sha256::digest(ciphertext);
@@ -288,7 +447,7 @@ fn encode_blob_aad(workspace_id: &str, blob_id: &str) -> Vec<u8> {
     aad
 }
 
-fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(bytes);

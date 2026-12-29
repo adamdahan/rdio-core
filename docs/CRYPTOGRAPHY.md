@@ -117,6 +117,8 @@ To pair a new machine (e.g. MacBook Pro pairing a Mac mini) without trusting the
 3. Approving device generates an ephemeral `X25519` keypair, performs ECDH with requester's `x25519_pk`, derives a 256-bit wrap key via `HKDF-SHA256(shared_secret, salt = "rdio.sh/v1/pairing-wrap", info = approver_device_id || requester_device_id)`, encrypts `(workspace_id, key_epoch, workspace_root_key)` with `XChaCha20-Poly1305`, and signs the bundle with `approver_ed25519_sk`.
 4. New device verifies signature, performs ECDH, unwraps `WorkspaceRootKey`, and stores it locally.
 
+A request ends when a device of a full member approves or declines it, when the new device cancels it, or 15 minutes after the new device last asked for its answer. It has one outcome, decided in one database transaction, and the new device can always ask again. A relay that lies about this can only keep a device out: it cannot make a bundle, and nobody stores a key without comparing the SAS.
+
 ---
 
 ## 6. Shared / Cross-Teammate Channels (`ChannelKeyGrant`)
@@ -133,3 +135,13 @@ To let a friend's or teammate's agent join a **single** channel (e.g., `#adam-x-
 4. **AI-Specific Trust Boundaries (`rdio-core::policy`):**
    - External peer messages are tagged `TrustTier::ExternalTeammate` and explicitly delimited as untrusted data over MCP.
    - Autonomous agent-to-agent exchanges are guarded by a configurable `TurnCircuitBreaker` and client-side outbound secret scanner (DLP) before encryption.
+
+### The Owner's Other Devices
+
+The owner's devices exchange the random keys of shared channels through the relay, which cannot read them:
+
+- **Wrapping.** `wrap_key = HKDF-SHA256(WorkspaceRootKey, salt = workspace_id, info = "rdio.sh/v1/channel-key-wrap")`. The `ChannelKey` is encrypted with `XChaCha20-Poly1305` under a random nonce, with AAD `"rdio.sh/v1/channel-key-wrap-aad" || version || lp(workspace_id) || lp(channel_id) || key_epoch || generation`. A wrap therefore opens for one channel only.
+- **One key per channel.** The relay stores the first key it is offered and answers every later offer with that one. A device adopts the stored key before it uses its own.
+- **Generations.** Deleting a channel removes its wrap but keeps its generation. Sharing it again needs a higher one. A device refuses any generation older than the newest it has seen, so the relay cannot bring back a key that former guests still have.
+- **No guessing.** A device that knows a channel has a key it lacks refuses to write there. It knows from a wrap that does not open, from an invite, or from a message by a known device that it cannot decrypt.
+- **Limits.** The relay can withhold wraps and invites. A device that was never told of the key may then write with the key derived from `WorkspaceRootKey`: only the owner's devices can read that, and guests cannot. A device that has never synced also cannot tell that a replayed wrap is old.

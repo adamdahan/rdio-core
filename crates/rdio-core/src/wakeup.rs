@@ -54,9 +54,11 @@ pub fn trigger_wakeup(
     msg: &DecryptedMessage,
     local_nick: &str,
 ) -> Result<(), String> {
+    let safe_body = msg.payload.body.replace(['\r', '\n'], " ");
+    let safe_author = msg.payload.author.replace(['\r', '\n'], " ");
+    let safe_channel = msg.channel_id.replace(['\r', '\n'], "");
     let prompt = format!(
-        "[rdio #{}] <{}>: {} -- reply as '{}' via rdio MCP",
-        msg.channel_id, msg.payload.author, msg.payload.body, local_nick
+        "[rdio #{safe_channel}] <{safe_author}>: {safe_body} -- reply as '{local_nick}' via rdio MCP"
     );
 
     match target {
@@ -136,8 +138,8 @@ pub fn trigger_wakeup(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use rdio_protocol::PlaintextMessagePayload;
+    use rdio_protocol::Timestamp;
 
     use super::*;
 
@@ -151,7 +153,7 @@ mod tests {
             message_id: "m-1".into(),
             sender_device_id: "dev-1".into(),
             key_epoch: 0,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             payload,
         }
     }

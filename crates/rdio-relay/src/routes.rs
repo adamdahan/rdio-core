@@ -3,7 +3,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     body::Bytes,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -12,32 +12,88 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, patch, post},
-    Json, Router,
+    Extension, Json, Router,
 };
-use futures_util::{stream::Stream, SinkExt, StreamExt as FuturesStreamExt};
+use futures_util::{
+    stream::{SplitSink, Stream},
+    SinkExt, StreamExt as FuturesStreamExt,
+};
 use rdio_protocol::{
-    AcceptChannelInviteRequest, AuthRequest, AuthResponse, BlobUploadResponse, ControlPauseRequest,
-    CreateChannelInviteRequest, CreateWorkspaceRequest, PublishEnvelopeRequest,
-    RegisterDeviceRequest, RelayChannelKeyGrant, RelayEvent, SubmitPairingBundle,
-    SubmitPairingRequest, UpdateRetentionRequest, WsClientFrame, WsServerFrame,
+    AcceptChannelInviteRequest, ControlPauseRequest, CreateChannelInviteRequest,
+    CreateWorkspaceRequest, DeliveryReceiptRequest, PublishEnvelopeRequest, RegisterDeviceRequest,
+    RelayChannelKeyGrant, RelayEvent, UpdateRetentionRequest, WsClientFrame, WsServerFrame,
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
 
 use crate::{
-    auth,
+    account_routes, auth, blob_routes, channel_key_routes,
+    client_ip::ClientIpSource,
     db::{MemberScope, RelayDb},
+    device_ownership::{ReceiptError, RegisterDeviceError},
+    device_removal,
     hub::WorkspaceHub,
+    live_feed::{Access, FeedEnd, LiveFeed, Logouts, RECHECK_INTERVAL},
+    pairing_routes,
+    publish::PublishError,
+    push_routes,
+    social::SocialSignIn,
 };
 
-const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024; // 50 MiB max encrypted blob
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB max JSON API body
+const MAX_ENVELOPE_CIPHERTEXT_B64: usize = 1024 * 1024; // 1 MiB max E2EE message envelope
+const MAX_WS_MESSAGE_BYTES: usize = 1_572_864; // 1.5 MiB max inbound WS frame/message
+const MAX_LIST_ENVELOPES_LIMIT: i64 = 500;
+const STORED_MESSAGES_PAGE: i64 = 200;
+const DELETIONS_PAGE: i64 = 200;
+pub(crate) const MAX_CHANNEL_ID_BYTES: usize = 64;
+const MAX_MESSAGE_ID_BYTES: usize = 128;
+/// For a request that was let in just before its account was deleted.
+pub(crate) const ACCOUNT_DELETED: &str = "this account was deleted";
+
+fn validate_publish_envelope(
+    req: &PublishEnvelopeRequest,
+    workspace_id: &str,
+) -> Result<(), &'static str> {
+    if req.workspace_id != workspace_id {
+        return Err("workspace_id mismatch");
+    }
+    if req.channel_id.is_empty()
+        || req.channel_id.len() > MAX_CHANNEL_ID_BYTES
+        || req.channel_id.chars().any(char::is_control)
+    {
+        return Err("invalid channel_id");
+    }
+    if req.message_id.is_empty()
+        || req.message_id.len() > MAX_MESSAGE_ID_BYTES
+        || req.message_id.chars().any(char::is_control)
+    {
+        return Err("invalid message_id");
+    }
+    if req.sender_device_id.is_empty()
+        || req.sender_device_id.len() > 128
+        || req.sender_device_id.chars().any(char::is_control)
+    {
+        return Err("invalid sender_device_id");
+    }
+    if req.nonce_b64.is_empty() || req.nonce_b64.len() > 128 {
+        return Err("invalid nonce_b64");
+    }
+    if req.signature_b64.is_empty() || req.signature_b64.len() > 256 {
+        return Err("invalid signature_b64");
+    }
+    if req.ciphertext_b64.is_empty() || req.ciphertext_b64.len() > MAX_ENVELOPE_CIPHERTEXT_B64 {
+        return Err("ciphertext exceeds 1 MiB envelope limit");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub db: RelayDb,
     pub hub: WorkspaceHub,
+    pub social: SocialSignIn,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +110,12 @@ fn default_limit() -> i64 {
 }
 
 #[derive(Debug, Deserialize)]
+struct ListDeletionsQuery {
+    #[serde(default)]
+    after_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct WsQuery {
     pub(crate) token: Option<String>,
     #[serde(default)]
@@ -61,11 +123,20 @@ pub(crate) struct WsQuery {
     pub(crate) channel_id: Option<String>,
 }
 
+/// Builds the relay for clients that connect to it directly.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    build_router_behind(state, ClientIpSource::default())
+}
+
+/// Builds the relay, reading client addresses from `client_ip_source`.
+pub fn build_router_behind(state: AppState, client_ip_source: ClientIpSource) -> Router {
+    let json_routes = Router::new()
+        .merge(account_routes::router())
+        .merge(push_routes::router())
+        .merge(channel_key_routes::router())
+        .merge(pairing_routes::router())
+        .merge(device_removal::router())
         .route("/health", get(health))
-        .route("/v1/auth/signup", post(signup))
-        .route("/v1/auth/login", post(login))
         .route(
             "/v1/workspaces",
             get(list_workspaces).post(create_workspace),
@@ -79,16 +150,8 @@ pub fn build_router(state: AppState) -> Router {
             get(list_devices).post(register_device),
         )
         .route(
-            "/v1/workspaces/{workspace_id}/pairing/requests",
-            get(list_pairing_requests).post(submit_pairing_request),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/pairing/bundles",
-            post(submit_pairing_bundle),
-        )
-        .route(
-            "/v1/workspaces/{workspace_id}/pairing/bundles/{requester_device_id}",
-            get(get_pairing_bundle),
+            "/v1/workspaces/{workspace_id}/devices/{device_id}/receipts",
+            post(confirm_delivery),
         )
         .route("/v1/workspaces/{workspace_id}/channels", get(list_channels))
         .route(
@@ -128,16 +191,19 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/workspaces/{workspace_id}/envelopes",
             get(list_envelopes).post(publish_envelope),
         )
+        .route(
+            "/v1/workspaces/{workspace_id}/deletions",
+            get(list_deletions),
+        )
         .route("/v1/workspaces/{workspace_id}/ws", get(ws_upgrade))
         .route("/v1/workspaces/{workspace_id}/stream", get(stream_events))
-        .route("/v1/workspaces/{workspace_id}/blobs", post(upload_blob))
-        .route(
-            "/v1/workspaces/{workspace_id}/blobs/{blob_id}",
-            get(download_blob),
-        )
-        .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
-        .layer(RequestBodyLimitLayer::new(MAX_BLOB_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(MAX_JSON_BODY_BYTES));
+
+    json_routes
+        .merge(blob_routes::router())
         .layer(CorsLayer::permissive())
+        .layer(Extension(client_ip_source))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -147,61 +213,6 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "ok": true,
         "service": "rdio-relay",
         "storage": state.db.backend_name()
-    }))
-}
-
-async fn signup(
-    State(state): State<AppState>,
-    Json(req): Json<AuthRequest>,
-) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<serde_json::Value>)> {
-    let email = req.email.trim().to_lowercase();
-    if !email.contains('@') || email.len() > 254 {
-        return Err(err_json(StatusCode::BAD_REQUEST, "invalid email address"));
-    }
-    let pw_hash = auth::hash_password(&req.password)
-        .map_err(|msg| err_json(StatusCode::BAD_REQUEST, &msg))?;
-    let (token, token_hash) = auth::generate_session_token();
-    let account_id = state
-        .db
-        .create_account(&email, &pw_hash, &token_hash)
-        .await
-        .map_err(|_| err_json(StatusCode::CONFLICT, "account already exists"))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(AuthResponse {
-            account_id,
-            email,
-            access_token: token,
-        }),
-    ))
-}
-
-async fn login(
-    State(state): State<AppState>,
-    Json(req): Json<AuthRequest>,
-) -> Result<Json<AuthResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let email = req.email.trim().to_lowercase();
-    let Some((account_id, pw_hash)) = state
-        .db
-        .find_account_by_email(&email)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "lookup error"))?
-    else {
-        return Err(err_json(StatusCode::UNAUTHORIZED, "invalid credentials"));
-    };
-    if !auth::verify_password(&req.password, &pw_hash) {
-        return Err(err_json(StatusCode::UNAUTHORIZED, "invalid credentials"));
-    }
-    let (token, token_hash) = auth::generate_session_token();
-    state
-        .db
-        .create_session(&account_id, &token_hash)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "session error"))?;
-    Ok(Json(AuthResponse {
-        account_id,
-        email,
-        access_token: token,
     }))
 }
 
@@ -274,9 +285,38 @@ async fn register_device(
 > {
     let account_id = require_account(&state, &headers).await?;
     let _scope = require_membership(&state, &workspace_id, &account_id).await?;
+    if req
+        .keys_signature_b64
+        .as_deref()
+        .is_some_and(|sig| sig.len() > device_removal::MAX_FIELD_BYTES)
+    {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "keys_signature_b64 too large",
+        ));
+    }
     let dev = state
         .db
-        .register_device(&workspace_id, &req)
+        .register_device(&workspace_id, &account_id, &req)
+        .await
+        .map_err(|e| match e {
+            RegisterDeviceError::OwnedByAnotherAccount => err_json(
+                StatusCode::FORBIDDEN,
+                "device_id already registered to another account",
+            ),
+            RegisterDeviceError::Removed => {
+                err_json(StatusCode::FORBIDDEN, device_removal::DEVICE_WAS_REMOVED)
+            }
+            RegisterDeviceError::AccountDeleted => {
+                err_json(StatusCode::UNAUTHORIZED, ACCOUNT_DELETED)
+            }
+            RegisterDeviceError::Database(_) => {
+                err_json(StatusCode::INTERNAL_SERVER_ERROR, "register device failed")
+            }
+        })?;
+    state
+        .db
+        .note_session_device(&bearer_token_hash(&headers, None)?, &dev.device_id)
         .await
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "register device failed"))?;
     state
@@ -300,96 +340,41 @@ async fn list_devices(
     Ok(Json(json!({ "devices": devices })))
 }
 
-async fn submit_pairing_request(
+/// Lets a device without a live connection, such as an iPhone, confirm what it has saved.
+async fn confirm_delivery(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(workspace_id): Path<String>,
-    Json(req): Json<SubmitPairingRequest>,
-) -> Result<
-    (StatusCode, Json<rdio_protocol::RelayPairingRequest>),
-    (StatusCode, Json<serde_json::Value>),
-> {
+    Path((workspace_id, device_id)): Path<(String, String)>,
+    Json(req): Json<DeliveryReceiptRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     let account_id = require_account(&state, &headers).await?;
     let scope = require_membership(&state, &workspace_id, &account_id).await?;
     if !scope.is_full() {
         return Err(err_json(StatusCode::FORBIDDEN, "full membership required"));
     }
-    let saved = state
-        .db
-        .save_pairing_request(&workspace_id, &req)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "save pairing request"))?;
     state
-        .hub
-        .publish(&workspace_id, RelayEvent::PairingRequested(saved.clone()));
-    Ok((StatusCode::CREATED, Json(saved)))
+        .db
+        .ack_device_delivery(&workspace_id, &account_id, &device_id, req.seq_id)
+        .await
+        .map_err(|e| {
+            let status = match e {
+                ReceiptError::InvalidNumber => StatusCode::BAD_REQUEST,
+                ReceiptError::NotYourDevice => StatusCode::FORBIDDEN,
+                ReceiptError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            err_json(status, receipt_error_message(&e))
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_pairing_requests(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(workspace_id): Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let account_id = require_account(&state, &headers).await?;
-    let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if !scope.is_full() {
-        return Err(err_json(StatusCode::FORBIDDEN, "full membership required"));
+fn receipt_error_message(error: &ReceiptError) -> &'static str {
+    match error {
+        ReceiptError::InvalidNumber => "seq_id must be positive",
+        ReceiptError::NotYourDevice => {
+            "device not registered or not owned by authenticated account"
+        }
+        ReceiptError::Database(_) => "receipt could not be saved",
     }
-    let requests = state
-        .db
-        .list_pairing_requests(&workspace_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "list pairing requests"))?;
-    Ok(Json(json!({ "requests": requests })))
-}
-
-async fn submit_pairing_bundle(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(workspace_id): Path<String>,
-    Json(req): Json<SubmitPairingBundle>,
-) -> Result<
-    (StatusCode, Json<rdio_protocol::RelayPairingBundle>),
-    (StatusCode, Json<serde_json::Value>),
-> {
-    let account_id = require_account(&state, &headers).await?;
-    let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if !scope.is_full() {
-        return Err(err_json(StatusCode::FORBIDDEN, "full membership required"));
-    }
-    let saved = state
-        .db
-        .save_pairing_bundle(&workspace_id, &req)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "save pairing bundle"))?;
-    state
-        .hub
-        .publish(&workspace_id, RelayEvent::PairingApproved(saved.clone()));
-    Ok((StatusCode::CREATED, Json(saved)))
-}
-
-async fn get_pairing_bundle(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((workspace_id, requester_device_id)): Path<(String, String)>,
-) -> Result<Json<rdio_protocol::RelayPairingBundle>, (StatusCode, Json<serde_json::Value>)> {
-    let account_id = require_account(&state, &headers).await?;
-    let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if !scope.is_full() {
-        return Err(err_json(StatusCode::FORBIDDEN, "full membership required"));
-    }
-    let Some(bundle) = state
-        .db
-        .get_pairing_bundle(&workspace_id, &requester_device_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "get pairing bundle"))?
-    else {
-        return Err(err_json(
-            StatusCode::NOT_FOUND,
-            "pairing bundle not ready yet",
-        ));
-    };
-    Ok(Json(bundle))
 }
 
 async fn create_channel_invite(
@@ -461,11 +446,40 @@ async fn accept_channel_invite(
     Json(req): Json<AcceptChannelInviteRequest>,
 ) -> Result<Json<rdio_protocol::ChannelInvite>, (StatusCode, Json<serde_json::Value>)> {
     let account_id = require_account(&state, &headers).await?;
+    if req.enrollment_nonce.trim().len() < 16
+        || req.enrollment_expires_at.trim().is_empty()
+        || req.enrollment_signature_b64.trim().is_empty()
+    {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "signed enrollment_nonce, enrollment_expires_at, and enrollment_signature_b64 are required",
+        ));
+    }
+    let exp = rdio_protocol::Timestamp::parse_rfc3339(req.enrollment_expires_at.trim())
+        .map_err(|_| err_json(StatusCode::BAD_REQUEST, "invalid enrollment_expires_at"))?;
+    let now = rdio_protocol::Timestamp::now();
+    if exp <= now || exp > now + time::Duration::hours(24) {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "enrollment_expires_at must be in the future and within 24 hours",
+        ));
+    }
+    let Some(existing) = state
+        .db
+        .get_channel_invite(&invite_code)
+        .await
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "get invite failed"))?
+    else {
+        return Err(err_json(StatusCode::NOT_FOUND, "invite not found"));
+    };
+    if existing.created_at + time::Duration::hours(24) < now {
+        return Err(err_json(StatusCode::GONE, "invite has expired"));
+    }
     let invite = state
         .db
         .accept_channel_invite(&invite_code, &account_id, &req)
         .await
-        .map_err(|msg| err_json(StatusCode::BAD_REQUEST, &msg))?;
+        .map_err(|msg| err_json(StatusCode::CONFLICT, &msg))?;
     state.hub.publish(
         &invite.workspace_id,
         RelayEvent::ChannelInviteAccepted(Box::new(invite.clone())),
@@ -495,6 +509,16 @@ async fn grant_channel_invite(
             "only workspace owners can approve channel grants",
         ));
     }
+    if let Some(ref exp_str) = existing.joiner_enrollment_expires_at {
+        let valid_exp = rdio_protocol::Timestamp::parse_rfc3339(exp_str.trim())
+            .is_ok_and(|dt| dt > rdio_protocol::Timestamp::now());
+        if !valid_exp {
+            return Err(err_json(
+                StatusCode::GONE,
+                "joiner enrollment has expired; generate a fresh invite",
+            ));
+        }
+    }
     let invite = state
         .db
         .grant_channel_invite(&invite_code, &grant)
@@ -522,14 +546,14 @@ async fn publish_envelope(
             "channel outside external invite scope",
         ));
     }
-    if req.workspace_id != workspace_id {
-        return Err(err_json(StatusCode::BAD_REQUEST, "workspace_id mismatch"));
+    if let Err(msg) = validate_publish_envelope(&req, &workspace_id) {
+        return Err(err_json(StatusCode::BAD_REQUEST, msg));
     }
     let env = state
         .db
-        .insert_envelope(&req)
+        .insert_envelope(&req, &account_id)
         .await
-        .map_err(|_| err_json(StatusCode::CONFLICT, "duplicate or invalid envelope"))?;
+        .map_err(PublishError::into_rejection)?;
     state
         .hub
         .publish(&workspace_id, RelayEvent::Envelope(Box::new(env.clone())));
@@ -558,17 +582,42 @@ async fn list_envelopes(
             Some(allowed.as_str())
         }
     };
+    let clamped_limit = query.limit.clamp(1, MAX_LIST_ENVELOPES_LIMIT);
     let envelopes = state
         .db
         .list_envelopes(
             &workspace_id,
             effective_channel,
             query.after_seq,
-            query.limit,
+            clamped_limit,
         )
         .await
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "list envelopes failed"))?;
     Ok(Json(json!({ "envelopes": envelopes })))
+}
+
+async fn list_deletions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<ListDeletionsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let account_id = require_account(&state, &headers).await?;
+    let only_channel = match require_membership(&state, &workspace_id, &account_id).await? {
+        MemberScope::Full => None,
+        MemberScope::ChannelOnly(allowed) => Some(allowed),
+    };
+    let deletions = state
+        .db
+        .list_deletions(
+            &workspace_id,
+            only_channel.as_deref(),
+            query.after_id,
+            DELETIONS_PAGE,
+        )
+        .await
+        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "list deletions failed"))?;
+    Ok(Json(json!({ "deletions": deletions })))
 }
 
 async fn list_channels(
@@ -593,15 +642,18 @@ async fn delete_channel(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let account_id = require_account(&state, &headers).await?;
     let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if !scope.allows_channel(&channel_id) {
+    if !scope.is_full() {
         return Err(err_json(
             StatusCode::FORBIDDEN,
-            "channel outside external invite scope",
+            "only full workspace members can delete channels",
         ));
+    }
+    if channel_id.len() > MAX_CHANNEL_ID_BYTES {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid channel_id"));
     }
     let deleted_messages = state
         .db
-        .delete_channel_envelopes(&workspace_id, &channel_id)
+        .delete_channel(&workspace_id, &channel_id)
         .await
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "delete channel failed"))?;
     state.hub.publish(
@@ -625,11 +677,14 @@ async fn clear_channel(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let account_id = require_account(&state, &headers).await?;
     let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if !scope.allows_channel(&channel_id) {
+    if !scope.is_full() {
         return Err(err_json(
             StatusCode::FORBIDDEN,
-            "channel outside external invite scope",
+            "only full workspace members can clear channels",
         ));
+    }
+    if channel_id.len() > MAX_CHANNEL_ID_BYTES {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid channel_id"));
     }
     let deleted_messages = state
         .db
@@ -663,19 +718,33 @@ async fn delete_message(
             "channel outside external invite scope",
         ));
     }
+    // Stored in the list of deletions, even if there is no such message.
+    if channel_id.len() > MAX_CHANNEL_ID_BYTES || message_id.len() > MAX_MESSAGE_ID_BYTES {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid message"));
+    }
     let deleted_from_relay = state
         .db
-        .delete_envelope(&workspace_id, &channel_id, &message_id)
+        .delete_envelope(
+            &workspace_id,
+            &channel_id,
+            &message_id,
+            &account_id,
+            scope.is_full(),
+        )
         .await
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "delete message failed"))?;
-    state.hub.publish(
-        &workspace_id,
-        RelayEvent::MessageDeleted {
-            workspace_id: workspace_id.clone(),
-            channel_id: channel_id.clone(),
-            message_id: message_id.clone(),
-        },
-    );
+    // The relay may have purged the message while other devices still hold a copy, so members are
+    // always believed. A guest is believed only while the relay can check whose message it was.
+    if deleted_from_relay || scope.is_full() {
+        state.hub.publish(
+            &workspace_id,
+            RelayEvent::MessageDeleted {
+                workspace_id: workspace_id.clone(),
+                channel_id: channel_id.clone(),
+                message_id: message_id.clone(),
+            },
+        );
+    }
     Ok(Json(json!({
         "channel_id": channel_id,
         "message_id": message_id,
@@ -690,7 +759,13 @@ async fn control_pause(
     Json(req): Json<ControlPauseRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let account_id = require_account(&state, &headers).await?;
-    let _scope = require_membership(&state, &workspace_id, &account_id).await?;
+    let scope = require_membership(&state, &workspace_id, &account_id).await?;
+    if !scope.is_full() {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "only full workspace members can pause workspace agents",
+        ));
+    }
     state.hub.publish(
         &workspace_id,
         RelayEvent::ControlPause {
@@ -713,52 +788,54 @@ async fn ws_upgrade(
     Path(workspace_id): Path<String>,
     Query(query): Query<WsQuery>,
 ) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let account_id = require_account_or_query(&state, &headers, query.token.as_deref()).await?;
-    let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    let effective_filter = match &scope {
+    let logouts = Logouts::watch(&state.hub);
+    let access = authorize(&state, &headers, query.token.as_deref(), workspace_id).await?;
+    let channel_filter = match &access.scope {
         MemberScope::Full => query.channel_id,
         MemberScope::ChannelOnly(allowed) => Some(allowed.clone()),
     };
-    Ok(ws.on_upgrade(move |socket| {
-        handle_ws_socket(
-            socket,
-            state,
-            workspace_id,
-            scope,
-            query.after_seq,
-            effective_filter,
-        )
-    }))
+    Ok(ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| {
+            handle_ws_socket(
+                socket,
+                state,
+                access,
+                logouts,
+                query.after_seq,
+                channel_filter,
+            )
+        }))
 }
 
 async fn handle_ws_socket(
     socket: WebSocket,
     state: AppState,
-    workspace_id: String,
-    scope: MemberScope,
+    access: Access,
+    logouts: Logouts,
     after_seq: Option<i64>,
     channel_filter: Option<String>,
 ) {
     // Subscribe BEFORE optional backlog query so zero events are lost in the gap
-    let mut rx = state.hub.subscribe(&workspace_id);
+    let mut feed = LiveFeed::new(
+        state.db.clone(),
+        &state.hub,
+        access,
+        logouts,
+        channel_filter.clone(),
+        RECHECK_INTERVAL,
+    );
+    let access = feed.access().clone();
     let (mut sender, mut receiver) = FuturesStreamExt::split(socket);
 
     if let Some(since) = after_seq {
-        if let Ok(backlog) = state
-            .db
-            .list_envelopes(&workspace_id, channel_filter.as_deref(), since, 200)
-            .await
+        let filter = channel_filter.as_deref();
+        if let Err(close) =
+            send_stored_messages(&mut sender, &state.db, &mut feed, filter, since).await
         {
-            for env in backlog {
-                let frame = WsServerFrame::Event {
-                    event: Box::new(RelayEvent::Envelope(Box::new(env))),
-                };
-                if let Ok(txt) = serde_json::to_string(&frame) {
-                    if sender.send(Message::Text(txt.into())).await.is_err() {
-                        return;
-                    }
-                }
-            }
+            let _ = sender.send(close).await;
+            return;
         }
     }
 
@@ -772,30 +849,32 @@ async fn handle_ws_socket(
                     break;
                 }
             }
-            ev = rx.recv() => {
-                match ev {
-                    Ok(event) => {
-                        if !event_visible_to_scope(&event, &scope, channel_filter.as_deref()) {
-                            continue;
-                        }
-                        let frame = WsServerFrame::Event {
-                            event: Box::new(event),
-                        };
-                        if let Ok(txt) = serde_json::to_string(&frame) {
-                            if sender.send(Message::Text(txt.into())).await.is_err() {
-                                break;
-                            }
-                        }
+            event = feed.next() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(end) => {
+                        let _ = sender.send(close_message(end)).await;
+                        break;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let frame = WsServerFrame::Event {
+                    event: Box::new(event),
+                };
+                if let Ok(txt) = serde_json::to_string(&frame) {
+                    if sender.send(Message::Text(txt.into())).await.is_err() {
+                        break;
+                    }
                 }
             }
             inbound = FuturesStreamExt::next(&mut receiver) => {
                 let Some(Ok(msg)) = inbound else { break };
                 match msg {
                     Message::Text(txt) => {
-                        let reply = handle_ws_client_text(&state, &workspace_id, &scope, &txt).await;
+                        if !access.is_current(&state.db).await {
+                            let _ = sender.send(close_message(FeedEnd::AccessEnded)).await;
+                            break;
+                        }
+                        let reply = handle_ws_client_text(&state, &access, &txt).await;
                         if let Ok(out) = serde_json::to_string(&reply) {
                             if sender.send(Message::Text(out.into())).await.is_err() {
                                 break;
@@ -815,54 +894,93 @@ async fn handle_ws_socket(
     }
 }
 
-fn event_visible_to_scope(
-    event: &RelayEvent,
-    scope: &MemberScope,
+/// Sends everything stored after `since`, or returns how to close the connection.
+///
+/// Must not stop early: the device would take the next live message as proof that it has
+/// everything before it, and confirm messages that it never received.
+async fn send_stored_messages(
+    sender: &mut SplitSink<WebSocket, Message>,
+    db: &RelayDb,
+    feed: &mut LiveFeed,
     channel_filter: Option<&str>,
-) -> bool {
-    match event {
-        RelayEvent::Envelope(env) => {
-            scope.allows_channel(&env.channel_id)
-                && channel_filter.is_none_or(|ch| ch == env.channel_id)
+    mut since: i64,
+) -> Result<(), Message> {
+    let workspace_id = feed.access().workspace_id.clone();
+    loop {
+        let page = db
+            .list_envelopes(&workspace_id, channel_filter, since, STORED_MESSAGES_PAGE)
+            .await
+            .map_err(|_| close_message(FeedEnd::MissedEvents))?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        since = last.seq_id;
+        for envelope in page {
+            if feed.has_logged_out() {
+                return Err(close_message(FeedEnd::AccessEnded));
+            }
+            let frame = WsServerFrame::Event {
+                event: Box::new(RelayEvent::Envelope(Box::new(envelope))),
+            };
+            let Ok(text) = serde_json::to_string(&frame) else {
+                return Err(close_message(FeedEnd::MissedEvents));
+            };
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                return Err(close_message(FeedEnd::MissedEvents));
+            }
         }
-        RelayEvent::ChannelCleared { channel_id, .. }
-        | RelayEvent::ChannelDeleted { channel_id, .. }
-        | RelayEvent::MessageDeleted { channel_id, .. } => {
-            scope.allows_channel(channel_id) && channel_filter.is_none_or(|ch| ch == channel_id)
-        }
-        RelayEvent::PairingRequested(_) | RelayEvent::PairingApproved(_) => scope.is_full(),
-        RelayEvent::ChannelInviteAccepted(inv) | RelayEvent::ChannelKeyGranted(inv) => {
-            scope.allows_channel(&inv.channel_id)
-        }
-        RelayEvent::DeviceRegistered(_) | RelayEvent::ControlPause { .. } => true,
     }
 }
 
-async fn handle_ws_client_text(
-    state: &AppState,
-    workspace_id: &str,
-    scope: &MemberScope,
-    txt: &str,
-) -> WsServerFrame {
+fn close_message(end: FeedEnd) -> Message {
+    let (code, reason) = match end {
+        FeedEnd::AccessEnded => (close_code::POLICY, "session ended"),
+        FeedEnd::MissedEvents => (close_code::AGAIN, "connect again to get missed messages"),
+    };
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+async fn handle_ws_client_text(state: &AppState, access: &Access, txt: &str) -> WsServerFrame {
+    let Access {
+        token_hash,
+        account_id,
+        workspace_id,
+        scope,
+    } = access;
+    if txt.len() > MAX_WS_MESSAGE_BYTES {
+        return WsServerFrame::Error {
+            message: "frame exceeds maximum allowed size".into(),
+        };
+    }
     match serde_json::from_str::<WsClientFrame>(txt) {
         Ok(WsClientFrame::Ping) => WsServerFrame::Pong,
         Ok(WsClientFrame::Ack { device_id, seq_id }) => {
+            if !scope.is_full() {
+                return WsServerFrame::Error {
+                    message: "external invitees cannot ack workspace ephemeral purges".into(),
+                };
+            }
             match state
                 .db
-                .ack_device_delivery(workspace_id, &device_id, seq_id)
+                .ack_device_delivery(workspace_id, account_id, &device_id, seq_id)
                 .await
             {
                 Ok(purged_envelopes) => WsServerFrame::DeliveryAcked {
                     seq_id,
                     purged_envelopes,
                 },
-                Err(e) => WsServerFrame::Error { message: e },
+                Err(e) => WsServerFrame::Error {
+                    message: receipt_error_message(&e).into(),
+                },
             }
         }
         Ok(WsClientFrame::Publish(pub_req)) => {
-            if pub_req.workspace_id != workspace_id {
+            if let Err(msg) = validate_publish_envelope(&pub_req, workspace_id) {
                 return WsServerFrame::Error {
-                    message: "workspace_id mismatch".into(),
+                    message: msg.into(),
                 };
             }
             if !scope.allows_channel(&pub_req.channel_id) {
@@ -870,7 +988,11 @@ async fn handle_ws_client_text(
                     message: "channel outside external invite scope".into(),
                 };
             }
-            match state.db.insert_envelope(&pub_req).await {
+            // Sending is use of the session. Pings and receipts are automatic, so they are not.
+            if let Err(e) = state.db.authenticate_token(token_hash).await {
+                return WsServerFrame::Error { message: e };
+            }
+            match state.db.insert_envelope(&pub_req, account_id).await {
                 Ok(env) => {
                     let ack = WsServerFrame::Ack {
                         message_id: env.message_id.clone(),
@@ -881,7 +1003,13 @@ async fn handle_ws_client_text(
                         .publish(workspace_id, RelayEvent::Envelope(Box::new(env)));
                     ack
                 }
-                Err(e) => WsServerFrame::Error { message: e },
+                Err(PublishError::AlreadySent(env)) => WsServerFrame::Ack {
+                    message_id: env.message_id,
+                    seq_id: env.seq_id,
+                },
+                Err(e) => WsServerFrame::Error {
+                    message: e.message().into(),
+                },
             }
         }
         Err(e) => WsServerFrame::Error {
@@ -896,20 +1024,25 @@ async fn stream_events(
     Path(workspace_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<serde_json::Value>)>
 {
-    let account_id = require_account(&state, &headers).await?;
-    let scope = require_membership(&state, &workspace_id, &account_id).await?;
-    let rx = state.hub.subscribe(&workspace_id);
-    let stream =
-        tokio_stream::StreamExt::filter_map(BroadcastStream::new(rx), move |item| match item {
-            Ok(event) => {
-                if !event_visible_to_scope(&event, &scope, None) {
-                    return None;
-                }
-                let payload = serde_json::to_string(&event).ok()?;
-                Some(Ok(Event::default().event("relay").data(payload)))
+    let logouts = Logouts::watch(&state.hub);
+    let access = authorize(&state, &headers, None, workspace_id).await?;
+    let feed = LiveFeed::new(
+        state.db.clone(),
+        &state.hub,
+        access,
+        logouts,
+        None,
+        RECHECK_INTERVAL,
+    );
+    let stream = futures_util::stream::unfold(feed, |mut feed| async move {
+        loop {
+            let event = feed.next().await.ok()?;
+            if let Ok(payload) = serde_json::to_string(&event) {
+                let event = Event::default().event("relay").data(payload);
+                return Some((Ok(event), feed));
             }
-            Err(_) => None,
-        });
+        }
+    });
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(20))
@@ -917,54 +1050,7 @@ async fn stream_events(
     ))
 }
 
-async fn upload_blob(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(workspace_id): Path<String>,
-    body: Bytes,
-) -> Result<(StatusCode, Json<BlobUploadResponse>), (StatusCode, Json<serde_json::Value>)> {
-    let account_id = require_account(&state, &headers).await?;
-    let _scope = require_membership(&state, &workspace_id, &account_id).await?;
-    if body.is_empty() {
-        return Err(err_json(StatusCode::BAD_REQUEST, "empty ciphertext blob"));
-    }
-    let size_bytes = body.len();
-    let blob_id = state
-        .db
-        .save_blob(&workspace_id, &body)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "save blob failed"))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(BlobUploadResponse {
-            blob_id,
-            size_bytes,
-        }),
-    ))
-}
-
-async fn download_blob(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((workspace_id, blob_id)): Path<(String, String)>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let account_id = require_account(&state, &headers).await?;
-    let _scope = require_membership(&state, &workspace_id, &account_id).await?;
-    let Some(bytes) = state
-        .db
-        .get_blob(&workspace_id, &blob_id)
-        .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "get blob failed"))?
-    else {
-        return Err(err_json(StatusCode::NOT_FOUND, "blob not found"));
-    };
-    Ok((
-        [(header::CONTENT_TYPE, "application/octet-stream")],
-        Bytes::from(bytes),
-    ))
-}
-
-async fn require_account(
+pub(crate) async fn require_account(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
@@ -976,14 +1062,7 @@ async fn require_account_or_query(
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
-        .ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-    let hash = auth::hash_token(raw);
+    let hash = bearer_token_hash(headers, query_token)?;
     state
         .db
         .authenticate_token(&hash)
@@ -992,7 +1071,39 @@ async fn require_account_or_query(
         .ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "invalid session token"))
 }
 
-async fn require_membership(
+/// Hashes the request's session token, preferring the `Authorization` header.
+pub(crate) fn bearer_token_hash(
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
+        .map(auth::hash_token)
+        .ok_or_else(|| err_json(StatusCode::UNAUTHORIZED, "missing bearer token"))
+}
+
+/// Authenticates a connection that stays open, keeping what is needed to check it again.
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    workspace_id: String,
+) -> Result<Access, (StatusCode, Json<serde_json::Value>)> {
+    let account_id = require_account_or_query(state, headers, query_token).await?;
+    let scope = require_membership(state, &workspace_id, &account_id).await?;
+    Ok(Access {
+        token_hash: bearer_token_hash(headers, query_token)?,
+        account_id,
+        workspace_id,
+        scope,
+    })
+}
+
+pub(crate) async fn require_membership(
     state: &AppState,
     workspace_id: &str,
     account_id: &str,
@@ -1005,6 +1116,40 @@ async fn require_membership(
         .ok_or_else(|| err_json(StatusCode::FORBIDDEN, "not a workspace member"))
 }
 
-fn err_json(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn err_json(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(json!({ "error": msg })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req() -> PublishEnvelopeRequest {
+        PublishEnvelopeRequest {
+            protocol_version: 1,
+            workspace_id: "ws-1".into(),
+            channel_id: "rdio.sh".into(),
+            message_id: "msg-1".into(),
+            sender_device_id: "dev-1".into(),
+            key_epoch: 0,
+            nonce_b64: "AAAA".into(),
+            ciphertext_b64: "BBBB".into(),
+            signature_b64: "CCCC".into(),
+        }
+    }
+
+    #[test]
+    fn publish_envelope_caps_oversized_and_malformed_fields() {
+        assert!(validate_publish_envelope(&sample_req(), "ws-1").is_ok());
+
+        let mut big = sample_req();
+        big.ciphertext_b64 = "A".repeat(MAX_ENVELOPE_CIPHERTEXT_B64 + 1);
+        assert!(validate_publish_envelope(&big, "ws-1").is_err());
+
+        let mut bad_ch = sample_req();
+        bad_ch.channel_id = "bad\nchan".into();
+        assert!(validate_publish_envelope(&bad_ch, "ws-1").is_err());
+
+        assert!(validate_publish_envelope(&sample_req(), "ws-other").is_err());
+    }
 }

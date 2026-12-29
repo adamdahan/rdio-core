@@ -1,11 +1,17 @@
+mod account_deletion;
+mod activity;
+mod channel_keys;
+mod device_removal;
+mod owner_keys;
+mod pairing;
+
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use rdio_protocol::Timestamp;
 use rdio_protocol::{
     AcceptChannelInviteRequest, ChannelInvite, ChannelSummary, CreateChannelInviteRequest,
-    DeviceRegistration, PublishEnvelopeRequest, RegisterDeviceRequest, RelayChannelKeyGrant,
-    RelayPairingBundle, RelayPairingRequest, RetentionPolicy, SubmitPairingBundle,
-    SubmitPairingRequest, WireEnvelope, WorkspaceSummary,
+    DeletionRecord, DeviceKind, DeviceRegistration, PublishEnvelopeRequest, RegisterDeviceRequest,
+    RelayChannelKeyGrant, RetentionPolicy, WireEnvelope, WorkspaceSummary,
 };
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgRow, PgSslMode},
@@ -13,7 +19,19 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use crate::db::MemberScope;
+use account_deletion::lock_account;
+
+use crate::{
+    auth::generate_invite_code,
+    auth::NO_PASSWORD,
+    db::MemberScope,
+    device_ownership::{ReceiptError, RegisterDeviceError, ASSIGN_UNOWNED_DEVICES},
+    publish::PublishError,
+    push::{NewMessage, PushTarget},
+    routes::ACCOUNT_DELETED,
+    session::SessionCutoffs,
+    storage::{SaveBlobError, Storage, Transfer, DEFAULT_LIMIT_BYTES},
+};
 
 #[derive(Clone)]
 pub(crate) struct PgDb {
@@ -27,9 +45,23 @@ const PG_MIGRATIONS: &[&str] = &[
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS account_identities (
+        provider TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (provider, subject)
+    )",
     "CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS push_subscriptions (
+        session_token_hash TEXT PRIMARY KEY REFERENCES sessions(token_hash) ON DELETE CASCADE,
+        push_token TEXT NOT NULL UNIQUE,
+        environment TEXT NOT NULL,
+        device_id TEXT NOT NULL,
         created_at TEXT NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS workspaces (
@@ -49,6 +81,7 @@ const PG_MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS devices (
         device_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL DEFAULT '',
         label TEXT NOT NULL,
         ed25519_public_b64 TEXT NOT NULL,
         x25519_public_b64 TEXT NOT NULL,
@@ -72,11 +105,29 @@ const PG_MIGRATIONS: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS idx_envelopes_ws_seq ON envelopes(workspace_id, seq_id)",
     "CREATE INDEX IF NOT EXISTS idx_envelopes_ws_chan_seq ON envelopes(workspace_id, channel_id, seq_id)",
+    "CREATE TABLE IF NOT EXISTS deletions (
+        deletion_id BIGSERIAL PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL,
+        message_id TEXT,
+        up_to_seq BIGINT NOT NULL,
+        deleted_at TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_deletions_ws ON deletions(workspace_id, deletion_id)",
+    "CREATE INDEX IF NOT EXISTS idx_deletions_message ON deletions(workspace_id, message_id)",
     "CREATE TABLE IF NOT EXISTS blobs (
         blob_id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
         ciphertext BYTEA NOT NULL,
         created_at TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_blobs_ws ON blobs(workspace_id)",
+    "CREATE TABLE IF NOT EXISTS workspace_transfer (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+        month TEXT NOT NULL,
+        uploaded_bytes BIGINT NOT NULL,
+        downloaded_bytes BIGINT NOT NULL,
+        PRIMARY KEY (workspace_id, month)
     )",
     "CREATE TABLE IF NOT EXISTS pairing_requests (
         workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
@@ -116,9 +167,20 @@ const PG_MIGRATIONS: &[&str] = &[
         joiner_label TEXT,
         joiner_ed25519_public_b64 TEXT,
         joiner_x25519_public_b64 TEXT,
+        joiner_enrollment_nonce TEXT,
+        joiner_enrollment_expires_at TEXT,
+        joiner_enrollment_signature_b64 TEXT,
         grant_json TEXT,
         created_at TEXT NOT NULL
     )",
+    "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_used_at TEXT",
+    "ALTER TABLE channel_invites ADD COLUMN IF NOT EXISTS joiner_enrollment_nonce TEXT",
+    "ALTER TABLE channel_invites ADD COLUMN IF NOT EXISTS joiner_enrollment_expires_at TEXT",
+    "ALTER TABLE channel_invites ADD COLUMN IF NOT EXISTS joiner_enrollment_signature_b64 TEXT",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE devices ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'unknown'",
+    "ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS storage_limit_bytes BIGINT",
+    "ALTER TABLE blobs ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
 ];
 
 impl PgDb {
@@ -135,13 +197,31 @@ impl PgDb {
             .await
             .map_err(|e| format!("connect postgres: {e}"))?;
 
-        for stmt in PG_MIGRATIONS {
+        let migrations = PG_MIGRATIONS
+            .iter()
+            .chain(channel_keys::MIGRATIONS)
+            .chain(pairing::MIGRATIONS)
+            .chain(device_removal::MIGRATIONS)
+            .chain(owner_keys::MIGRATIONS)
+            .chain(crate::activity::SCHEMA);
+        for stmt in migrations {
             sqlx::query(stmt)
                 .execute(&pool)
                 .await
                 .map_err(|e| format!("pg migration failed: {e}"))?;
         }
-        Ok(Self { pool })
+        sqlx::query(ASSIGN_UNOWNED_DEVICES)
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("assign unowned devices: {e}"))?;
+        sqlx::query("UPDATE sessions SET last_used_at = $1 WHERE last_used_at IS NULL")
+            .bind(Timestamp::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .map_err(|e| format!("backfill session last use: {e}"))?;
+        let db = Self { pool };
+        db.start_counting(&Timestamp::now().format_ymd()).await?;
+        Ok(db)
     }
 
     pub(crate) async fn create_account(
@@ -151,7 +231,7 @@ impl PgDb {
         token_hash: &str,
     ) -> Result<String, String> {
         let account_id = Uuid::now_v7().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_rfc3339();
         let mut tx = self
             .pool
             .begin()
@@ -168,7 +248,8 @@ impl PgDb {
         .await
         .map_err(|e| format!("account creation failed: {e}"))?;
         sqlx::query(
-            "INSERT INTO sessions (token_hash, account_id, created_at) VALUES ($1, $2, $3)",
+            "INSERT INTO sessions (token_hash, account_id, created_at, last_used_at)
+             VALUES ($1, $2, $3, $3)",
         )
         .bind(token_hash)
         .bind(&account_id)
@@ -192,34 +273,269 @@ impl PgDb {
         Ok(row.map(|r| (r.get(0), r.get(1))))
     }
 
+    pub(crate) async fn find_account_by_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let row = sqlx::query(
+            "SELECT a.account_id, a.email FROM account_identities i
+             JOIN accounts a ON a.account_id = i.account_id
+             WHERE i.provider = $1 AND i.subject = $2",
+        )
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("query identity: {e}"))?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
+    }
+
+    pub(crate) async fn create_account_with_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+        email: &str,
+    ) -> Result<Option<String>, String> {
+        let account_id = Uuid::now_v7().to_string();
+        let now = Timestamp::now().to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("begin tx: {e}"))?;
+        let created = sqlx::query(
+            "INSERT INTO accounts (account_id, email, password_hash, created_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING",
+        )
+        .bind(&account_id)
+        .bind(email)
+        .bind(NO_PASSWORD)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("account creation failed: {e}"))?;
+        if created.rows_affected() == 0 {
+            return Ok(None);
+        }
+        sqlx::query(
+            "INSERT INTO account_identities (provider, subject, account_id, created_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(provider)
+        .bind(subject)
+        .bind(&account_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("identity creation failed: {e}"))?;
+        tx.commit().await.map_err(|e| format!("commit tx: {e}"))?;
+        Ok(Some(account_id))
+    }
+
+    pub(crate) async fn link_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+        account_id: &str,
+    ) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("begin tx: {e}"))?;
+        if !lock_account(&mut tx, account_id).await? {
+            return Err(ACCOUNT_DELETED.into());
+        }
+        sqlx::query(
+            "INSERT INTO account_identities (provider, subject, account_id, created_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(provider)
+        .bind(subject)
+        .bind(account_id)
+        .bind(Timestamp::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("identity creation failed: {e}"))?;
+        tx.commit().await.map_err(|e| format!("commit tx: {e}"))
+    }
+
     pub(crate) async fn create_session(
         &self,
         account_id: &str,
         token_hash: &str,
     ) -> Result<(), String> {
-        let now = Utc::now().to_rfc3339();
+        let now = Timestamp::now().to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("begin tx: {e}"))?;
+        if !lock_account(&mut tx, account_id).await? {
+            return Err(ACCOUNT_DELETED.into());
+        }
         sqlx::query(
-            "INSERT INTO sessions (token_hash, account_id, created_at) VALUES ($1, $2, $3)",
+            "INSERT INTO sessions (token_hash, account_id, created_at, last_used_at)
+             VALUES ($1, $2, $3, $3)",
         )
         .bind(token_hash)
         .bind(account_id)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("insert session: {e}"))?;
-        Ok(())
+        tx.commit().await.map_err(|e| format!("commit tx: {e}"))
+    }
+
+    pub(crate) async fn session_account(
+        &self,
+        token_hash: &str,
+        cutoffs: &SessionCutoffs,
+    ) -> Result<Option<String>, String> {
+        sqlx::query("SELECT account_id FROM sessions WHERE token_hash = $1 AND last_used_at > $2")
+            .bind(token_hash)
+            .bind(&cutoffs.expired)
+            .fetch_optional(&self.pool)
+            .await
+            .map(|row| row.map(|r| r.get(0)))
+            .map_err(|e| format!("auth token lookup: {e}"))
     }
 
     pub(crate) async fn authenticate_token(
         &self,
         token_hash: &str,
+        cutoffs: &SessionCutoffs,
     ) -> Result<Option<String>, String> {
-        let row = sqlx::query("SELECT account_id FROM sessions WHERE token_hash = $1")
+        let account_id = self.session_account(token_hash, cutoffs).await?;
+        if account_id.is_some() {
+            sqlx::query(
+                "UPDATE sessions SET last_used_at = $1 WHERE token_hash = $2 AND last_used_at <= $3",
+            )
+            .bind(&cutoffs.now)
             .bind(token_hash)
-            .fetch_optional(&self.pool)
+            .bind(&cutoffs.stale)
+            .execute(&self.pool)
             .await
-            .map_err(|e| format!("auth token lookup: {e}"))?;
-        Ok(row.map(|r| r.get(0)))
+            .map_err(|e| format!("update session last use: {e}"))?;
+        }
+        Ok(account_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_session_last_use(
+        &self,
+        token_hash: &str,
+        at: &str,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE sessions SET last_used_at = $1 WHERE token_hash = $2")
+            .bind(at)
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("set session last use: {e}"))
+    }
+
+    pub(crate) async fn delete_session(&self, token_hash: &str) -> Result<(), String> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("delete session: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_push_subscription(
+        &self,
+        token_hash: &str,
+        device_id: &str,
+        target: &PushTarget,
+    ) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("begin push subscription: {e}"))?;
+        sqlx::query(
+            "DELETE FROM push_subscriptions WHERE push_token = $1 OR session_token_hash = $2",
+        )
+        .bind(&target.token)
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("replace push subscription: {e}"))?;
+        sqlx::query(
+            "INSERT INTO push_subscriptions
+                 (session_token_hash, push_token, environment, device_id, created_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(token_hash)
+        .bind(&target.token)
+        .bind(target.environment.as_str())
+        .bind(device_id)
+        .bind(Timestamp::now().to_rfc3339())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("insert push subscription: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit push subscription: {e}"))
+    }
+
+    pub(crate) async fn delete_push_subscription(&self, token_hash: &str) -> Result<(), String> {
+        sqlx::query("DELETE FROM push_subscriptions WHERE session_token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("delete push subscription: {e}"))
+    }
+
+    pub(crate) async fn delete_push_token(&self, push_token: &str) -> Result<(), String> {
+        sqlx::query("DELETE FROM push_subscriptions WHERE push_token = $1")
+            .bind(push_token)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("delete push token: {e}"))
+    }
+
+    pub(crate) async fn push_targets(
+        &self,
+        message: &NewMessage,
+        cutoffs: &SessionCutoffs,
+    ) -> Result<Vec<PushTarget>, String> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.push_token, p.environment FROM push_subscriptions p
+             JOIN sessions s ON s.token_hash = p.session_token_hash
+             JOIN workspace_members m ON m.account_id = s.account_id
+             WHERE m.workspace_id = $1 AND COALESCE(m.channel_scope, '') IN ('', $2)
+               AND p.device_id <> $3 AND s.last_used_at > $4",
+        )
+        .bind(&message.workspace_id)
+        .bind(&message.channel_id)
+        .bind(&message.from_device)
+        .bind(&cutoffs.expired)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("query push targets: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|(token, environment)| PushTarget::from_row(token, &environment))
+            .collect())
+    }
+
+    pub(crate) async fn purge_expired_sessions(
+        &self,
+        cutoffs: &SessionCutoffs,
+    ) -> Result<u64, String> {
+        sqlx::query("DELETE FROM sessions WHERE last_used_at <= $1")
+            .bind(&cutoffs.expired)
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(|e| format!("sweep sessions: {e}"))
     }
 
     pub(crate) async fn create_workspace(
@@ -228,13 +544,16 @@ impl PgDb {
         name: &str,
     ) -> Result<WorkspaceSummary, String> {
         let workspace_id = Uuid::now_v7().to_string();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let now_str = now.to_rfc3339();
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| format!("begin tx: {e}"))?;
+        if !lock_account(&mut tx, account_id).await? {
+            return Err(ACCOUNT_DELETED.into());
+        }
         sqlx::query(
             "INSERT INTO workspaces (workspace_id, owner_account_id, name, created_at) VALUES ($1, $2, $3, $4)",
         )
@@ -328,29 +647,44 @@ impl PgDb {
     pub(crate) async fn ack_device_delivery(
         &self,
         workspace_id: &str,
+        account_id: &str,
         device_id: &str,
         seq_id: i64,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, ReceiptError> {
+        if seq_id <= 0 {
+            return Err(ReceiptError::InvalidNumber);
+        }
+        let max_row =
+            sqlx::query("SELECT COALESCE(MAX(seq_id), 0) FROM envelopes WHERE workspace_id = $1")
+                .bind(workspace_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| ReceiptError::Database(format!("query max seq_id: {e}")))?;
+        let max_seq: i64 = max_row.get(0);
+        let effective_seq = seq_id.min(max_seq);
+
         let res = sqlx::query(
             "UPDATE devices
              SET acked_seq_id = GREATEST(acked_seq_id, $1)
-             WHERE workspace_id = $2 AND device_id = $3",
+             WHERE workspace_id = $2 AND device_id = $3
+               AND account_id = $4",
         )
-        .bind(seq_id)
+        .bind(effective_seq)
         .bind(workspace_id)
         .bind(device_id)
+        .bind(account_id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("update acked_seq_id: {e}"))?;
+        .map_err(|e| ReceiptError::Database(format!("update acked_seq_id: {e}")))?;
         if res.rows_affected() == 0 {
-            return Err("device not registered in workspace".into());
+            return Err(ReceiptError::NotYourDevice);
         }
 
         let mode_row = sqlx::query("SELECT retention_mode FROM workspaces WHERE workspace_id = $1")
             .bind(workspace_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| format!("query retention_mode: {e}"))?;
+            .map_err(|e| ReceiptError::Database(format!("query retention_mode: {e}")))?;
         let mode: Option<String> = mode_row.map(|r| r.get(0));
         if mode.as_deref() != Some("ephemeral") {
             return Ok(0);
@@ -360,7 +694,7 @@ impl PgDb {
             .bind(workspace_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| format!("query min_acked: {e}"))?;
+            .map_err(|e| ReceiptError::Database(format!("query min_acked: {e}")))?;
         let floor_seq: Option<i64> = min_row.and_then(|r| r.get(0));
         let Some(floor) = floor_seq.filter(|&v| v > 0) else {
             return Ok(0);
@@ -371,7 +705,7 @@ impl PgDb {
             .bind(floor)
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("purge acked envelopes: {e}"))?;
+            .map_err(|e| ReceiptError::Database(format!("purge acked envelopes: {e}")))?;
         Ok(purged.rows_affected())
     }
 
@@ -389,7 +723,7 @@ impl PgDb {
         for row in rows {
             let ws_id: String = row.get(0);
             let ttl_hours: i64 = row.get(1);
-            let cutoff = (Utc::now() - chrono::Duration::hours(ttl_hours)).to_rfc3339();
+            let cutoff = (Timestamp::now() - time::Duration::hours(ttl_hours)).to_rfc3339();
             let e =
                 sqlx::query("DELETE FROM envelopes WHERE workspace_id = $1 AND created_at < $2")
                     .bind(&ws_id)
@@ -434,24 +768,60 @@ impl PgDb {
     pub(crate) async fn register_device(
         &self,
         workspace_id: &str,
+        account_id: &str,
         req: &RegisterDeviceRequest,
-    ) -> Result<DeviceRegistration, String> {
-        let now = Utc::now();
+    ) -> Result<DeviceRegistration, RegisterDeviceError> {
+        let now = Timestamp::now();
         let now_str = now.to_rfc3339();
-        sqlx::query(
-            "INSERT INTO devices (device_id, workspace_id, label, ed25519_public_b64, x25519_public_b64, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (workspace_id, device_id) DO UPDATE SET label = EXCLUDED.label",
+        let failed =
+            |e: sqlx::Error| RegisterDeviceError::Database(format!("register device: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if !lock_account(&mut tx, account_id)
+            .await
+            .map_err(RegisterDeviceError::Database)?
+        {
+            return Err(RegisterDeviceError::AccountDeleted);
+        }
+        // One statement, so two accounts registering the same device cannot both succeed.
+        let stored: Option<(String, Option<String>)> = sqlx::query_as(
+            "INSERT INTO devices (
+                 device_id, workspace_id, account_id, label, ed25519_public_b64, x25519_public_b64,
+                 created_at, kind, keys_signature_b64
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (workspace_id, device_id) DO UPDATE SET label = EXCLUDED.label,
+                     kind = CASE EXCLUDED.kind WHEN 'unknown' THEN devices.kind ELSE EXCLUDED.kind END,
+                     keys_signature_b64 = CASE
+                         WHEN devices.ed25519_public_b64 = EXCLUDED.ed25519_public_b64
+                          AND devices.x25519_public_b64 = EXCLUDED.x25519_public_b64
+                         THEN COALESCE(EXCLUDED.keys_signature_b64, devices.keys_signature_b64)
+                         ELSE devices.keys_signature_b64
+                     END
+             WHERE devices.account_id = EXCLUDED.account_id AND devices.removed_at IS NULL
+                 RETURNING kind, keys_signature_b64",
         )
         .bind(&req.device_id)
         .bind(workspace_id)
+        .bind(account_id)
         .bind(&req.label)
         .bind(&req.ed25519_public_b64)
         .bind(&req.x25519_public_b64)
         .bind(&now_str)
-        .execute(&self.pool)
+        .bind(req.kind.as_str())
+        .bind(&req.keys_signature_b64)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| format!("register device: {e}"))?;
+        .map_err(failed)?;
+        let Some((kind, keys_signature_b64)) = stored else {
+            if device_removal::is_removed(&mut tx, workspace_id, &req.device_id)
+                .await
+                .map_err(RegisterDeviceError::Database)?
+            {
+                return Err(RegisterDeviceError::Removed);
+            }
+            return Err(RegisterDeviceError::OwnedByAnotherAccount);
+        };
+        tx.commit().await.map_err(failed)?;
         Ok(DeviceRegistration {
             device_id: req.device_id.clone(),
             workspace_id: workspace_id.to_owned(),
@@ -459,6 +829,9 @@ impl PgDb {
             ed25519_public_b64: req.ed25519_public_b64.clone(),
             x25519_public_b64: req.x25519_public_b64.clone(),
             created_at: now,
+            kind: DeviceKind::from_stored(&kind),
+            is_removed: false,
+            keys_signature_b64,
         })
     }
 
@@ -467,8 +840,9 @@ impl PgDb {
         workspace_id: &str,
     ) -> Result<Vec<DeviceRegistration>, String> {
         let rows = sqlx::query(
-            "SELECT device_id, workspace_id, label, ed25519_public_b64, x25519_public_b64, created_at
-             FROM devices WHERE workspace_id = $1 ORDER BY created_at ASC",
+            "SELECT device_id, workspace_id, label, ed25519_public_b64, x25519_public_b64, created_at, kind,
+                        removed_at IS NOT NULL, keys_signature_b64
+             FROM devices WHERE workspace_id = $1 AND NOT lacks_key ORDER BY created_at ASC",
         )
         .bind(workspace_id)
         .fetch_all(&self.pool)
@@ -485,162 +859,12 @@ impl PgDb {
                     ed25519_public_b64: r.get(3),
                     x25519_public_b64: r.get(4),
                     created_at: parse_ts(&ts),
+                    kind: DeviceKind::from_stored(r.get(6)),
+                    is_removed: r.get(7),
+                    keys_signature_b64: r.get(8),
                 }
             })
             .collect())
-    }
-
-    pub(crate) async fn save_pairing_request(
-        &self,
-        workspace_id: &str,
-        req: &SubmitPairingRequest,
-    ) -> Result<RelayPairingRequest, String> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        sqlx::query(
-            "INSERT INTO pairing_requests (
-                workspace_id, device_id, label, ed25519_public_b64, x25519_public_b64, signature_b64, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (workspace_id, device_id) DO UPDATE SET
-                label = EXCLUDED.label,
-                ed25519_public_b64 = EXCLUDED.ed25519_public_b64,
-                x25519_public_b64 = EXCLUDED.x25519_public_b64,
-                signature_b64 = EXCLUDED.signature_b64,
-                created_at = EXCLUDED.created_at",
-        )
-        .bind(workspace_id)
-        .bind(&req.device_id)
-        .bind(&req.label)
-        .bind(&req.ed25519_public_b64)
-        .bind(&req.x25519_public_b64)
-        .bind(&req.signature_b64)
-        .bind(&now_str)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| format!("save pairing request: {e}"))?;
-        Ok(RelayPairingRequest {
-            workspace_id: workspace_id.to_owned(),
-            device_id: req.device_id.clone(),
-            label: req.label.clone(),
-            ed25519_public_b64: req.ed25519_public_b64.clone(),
-            x25519_public_b64: req.x25519_public_b64.clone(),
-            signature_b64: req.signature_b64.clone(),
-            created_at: now,
-        })
-    }
-
-    pub(crate) async fn list_pairing_requests(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<RelayPairingRequest>, String> {
-        let rows = sqlx::query(
-            "SELECT workspace_id, device_id, label, ed25519_public_b64, x25519_public_b64, signature_b64, created_at
-             FROM pairing_requests WHERE workspace_id = $1 ORDER BY created_at DESC",
-        )
-        .bind(workspace_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("query pairing requests: {e}"))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let ts: String = r.get(6);
-                RelayPairingRequest {
-                    workspace_id: r.get(0),
-                    device_id: r.get(1),
-                    label: r.get(2),
-                    ed25519_public_b64: r.get(3),
-                    x25519_public_b64: r.get(4),
-                    signature_b64: r.get(5),
-                    created_at: parse_ts(&ts),
-                }
-            })
-            .collect())
-    }
-
-    pub(crate) async fn save_pairing_bundle(
-        &self,
-        workspace_id: &str,
-        req: &SubmitPairingBundle,
-    ) -> Result<RelayPairingBundle, String> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        sqlx::query(
-            "INSERT INTO pairing_bundles (
-                workspace_id, requester_device_id, approver_device_id, key_epoch,
-                ephemeral_x25519_public_b64, nonce_b64, ciphertext_b64, signature_b64, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (workspace_id, requester_device_id) DO UPDATE SET
-                approver_device_id = EXCLUDED.approver_device_id,
-                key_epoch = EXCLUDED.key_epoch,
-                ephemeral_x25519_public_b64 = EXCLUDED.ephemeral_x25519_public_b64,
-                nonce_b64 = EXCLUDED.nonce_b64,
-                ciphertext_b64 = EXCLUDED.ciphertext_b64,
-                signature_b64 = EXCLUDED.signature_b64,
-                created_at = EXCLUDED.created_at",
-        )
-        .bind(workspace_id)
-        .bind(&req.requester_device_id)
-        .bind(&req.approver_device_id)
-        .bind(i64::from(req.key_epoch))
-        .bind(&req.ephemeral_x25519_public_b64)
-        .bind(&req.nonce_b64)
-        .bind(&req.ciphertext_b64)
-        .bind(&req.signature_b64)
-        .bind(&now_str)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| format!("save pairing bundle: {e}"))?;
-        let _ =
-            sqlx::query("DELETE FROM pairing_requests WHERE workspace_id = $1 AND device_id = $2")
-                .bind(workspace_id)
-                .bind(&req.requester_device_id)
-                .execute(&self.pool)
-                .await;
-        Ok(RelayPairingBundle {
-            workspace_id: workspace_id.to_owned(),
-            key_epoch: req.key_epoch,
-            approver_device_id: req.approver_device_id.clone(),
-            requester_device_id: req.requester_device_id.clone(),
-            ephemeral_x25519_public_b64: req.ephemeral_x25519_public_b64.clone(),
-            nonce_b64: req.nonce_b64.clone(),
-            ciphertext_b64: req.ciphertext_b64.clone(),
-            signature_b64: req.signature_b64.clone(),
-            created_at: now,
-        })
-    }
-
-    pub(crate) async fn get_pairing_bundle(
-        &self,
-        workspace_id: &str,
-        requester_device_id: &str,
-    ) -> Result<Option<RelayPairingBundle>, String> {
-        let row = sqlx::query(
-            "SELECT workspace_id, key_epoch, approver_device_id, requester_device_id,
-                    ephemeral_x25519_public_b64, nonce_b64, ciphertext_b64, signature_b64, created_at
-             FROM pairing_bundles
-             WHERE workspace_id = $1 AND requester_device_id = $2",
-        )
-        .bind(workspace_id)
-        .bind(requester_device_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| format!("get pairing bundle: {e}"))?;
-        Ok(row.map(|r| {
-            let epoch: i64 = r.get(1);
-            let ts: String = r.get(8);
-            RelayPairingBundle {
-                workspace_id: r.get(0),
-                key_epoch: u32::try_from(epoch).unwrap_or(0),
-                approver_device_id: r.get(2),
-                requester_device_id: r.get(3),
-                ephemeral_x25519_public_b64: r.get(4),
-                nonce_b64: r.get(5),
-                ciphertext_b64: r.get(6),
-                signature_b64: r.get(7),
-                created_at: parse_ts(&ts),
-            }
-        }))
     }
 
     pub(crate) async fn create_channel_invite(
@@ -649,9 +873,8 @@ impl PgDb {
         channel_id: &str,
         req: &CreateChannelInviteRequest,
     ) -> Result<ChannelInvite, String> {
-        let raw = Uuid::now_v7().simple().to_string();
-        let invite_code = format!("rdio-{}-{}", &raw[..4], &raw[4..8]);
-        let now = Utc::now();
+        let invite_code = generate_invite_code();
+        let now = Timestamp::now();
         let now_str = now.to_rfc3339();
         sqlx::query(
             "INSERT INTO channel_invites (
@@ -689,6 +912,9 @@ impl PgDb {
             joiner_label: None,
             joiner_ed25519_public_b64: None,
             joiner_x25519_public_b64: None,
+            joiner_enrollment_nonce: None,
+            joiner_enrollment_expires_at: None,
+            joiner_enrollment_signature_b64: None,
             grant: None,
             created_at: now,
         })
@@ -704,7 +930,9 @@ impl PgDb {
                     wakeup_policy, max_turns, status,
                     joiner_account_id, joiner_device_id, joiner_label,
                     joiner_ed25519_public_b64, joiner_x25519_public_b64,
-                    grant_json, created_at
+                    grant_json, created_at,
+                    joiner_enrollment_nonce, joiner_enrollment_expires_at,
+                    joiner_enrollment_signature_b64
              FROM channel_invites WHERE invite_code = $1",
         )
         .bind(invite_code)
@@ -724,7 +952,9 @@ impl PgDb {
                     wakeup_policy, max_turns, status,
                     joiner_account_id, joiner_device_id, joiner_label,
                     joiner_ed25519_public_b64, joiner_x25519_public_b64,
-                    grant_json, created_at
+                    grant_json, created_at,
+                    joiner_enrollment_nonce, joiner_enrollment_expires_at,
+                    joiner_enrollment_signature_b64
              FROM channel_invites WHERE workspace_id = $1 ORDER BY created_at DESC",
         )
         .bind(workspace_id)
@@ -740,6 +970,10 @@ impl PgDb {
         joiner_account_id: &str,
         req: &AcceptChannelInviteRequest,
     ) -> Result<ChannelInvite, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+        if !lock_account(&mut tx, joiner_account_id).await? {
+            return Err(ACCOUNT_DELETED.into());
+        }
         let res = sqlx::query(
             "UPDATE channel_invites
              SET status = 'accepted',
@@ -747,21 +981,28 @@ impl PgDb {
                  joiner_device_id = $2,
                  joiner_label = $3,
                  joiner_ed25519_public_b64 = $4,
-                 joiner_x25519_public_b64 = $5
-             WHERE invite_code = $6 AND status IN ('pending', 'accepted')",
+                 joiner_x25519_public_b64 = $5,
+                 joiner_enrollment_nonce = $6,
+                 joiner_enrollment_expires_at = $7,
+                 joiner_enrollment_signature_b64 = $8
+             WHERE invite_code = $9 AND status = 'pending'",
         )
         .bind(joiner_account_id)
         .bind(&req.device_id)
         .bind(&req.label)
         .bind(&req.ed25519_public_b64)
         .bind(&req.x25519_public_b64)
+        .bind(&req.enrollment_nonce)
+        .bind(&req.enrollment_expires_at)
+        .bind(&req.enrollment_signature_b64)
         .bind(invite_code)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("accept channel invite: {e}"))?;
         if res.rows_affected() == 0 {
-            return Err("invite not found or already granted".into());
+            return Err("invite not found or already accepted/granted".into());
         }
+        tx.commit().await.map_err(|e| format!("commit: {e}"))?;
         self.get_channel_invite(invite_code)
             .await?
             .ok_or_else(|| "invite disappeared".into())
@@ -776,26 +1017,44 @@ impl PgDb {
             .get_channel_invite(invite_code)
             .await?
             .ok_or_else(|| "invite not found".to_owned())?;
+        if existing.status != "accepted" {
+            return Err("invite is not in accepted state".to_owned());
+        }
+        if grant.workspace_id != existing.workspace_id
+            || grant.channel_id != existing.channel_id
+            || existing.joiner_device_id.as_deref() != Some(grant.recipient_device_id.as_str())
+        {
+            return Err("channel grant does not match enrolled invite recipient".to_owned());
+        }
         let joiner_account_id = existing
             .joiner_account_id
             .clone()
             .ok_or_else(|| "invite has not been accepted by a joiner yet".to_owned())?;
         let grant_json = serde_json::to_string(grant).map_err(|e| format!("encode grant: {e}"))?;
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
 
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| format!("begin tx: {e}"))?;
-        sqlx::query(
-            "UPDATE channel_invites SET status = 'granted', grant_json = $1 WHERE invite_code = $2",
+        // The same order as a deletion of either account, so that neither blocks the other.
+        if !lock_account(&mut tx, &joiner_account_id).await? {
+            return Err(ACCOUNT_DELETED.into());
+        }
+        lock_workspace(&mut tx, &existing.workspace_id).await?;
+        let grant_res = sqlx::query(
+            "UPDATE channel_invites SET status = 'granted', grant_json = $1
+             WHERE invite_code = $2 AND status = 'accepted'",
         )
         .bind(&grant_json)
         .bind(invite_code)
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("save channel grant: {e}"))?;
+        if grant_res.rows_affected() == 0 {
+            return Err("invite already granted".to_owned());
+        }
 
         sqlx::query(
             "INSERT INTO workspace_members (workspace_id, account_id, channel_scope)
@@ -816,12 +1075,14 @@ impl PgDb {
             &existing.joiner_x25519_public_b64,
         ) {
             let _ = sqlx::query(
-                "INSERT INTO devices (device_id, workspace_id, label, ed25519_public_b64, x25519_public_b64, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (workspace_id, device_id) DO UPDATE SET label = EXCLUDED.label",
+                "INSERT INTO devices (device_id, workspace_id, account_id, label, ed25519_public_b64, x25519_public_b64, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (workspace_id, device_id) DO UPDATE SET label = EXCLUDED.label
+                 WHERE devices.account_id = EXCLUDED.account_id",
             )
             .bind(dev_id)
             .bind(&existing.workspace_id)
+            .bind(&joiner_account_id)
             .bind(label)
             .bind(ed_b64)
             .bind(x_b64)
@@ -839,14 +1100,31 @@ impl PgDb {
     pub(crate) async fn insert_envelope(
         &self,
         req: &PublishEnvelopeRequest,
-    ) -> Result<WireEnvelope, String> {
-        let now = Utc::now();
+        account_id: &str,
+    ) -> Result<WireEnvelope, PublishError> {
+        let now = Timestamp::now();
         let now_str = now.to_rfc3339();
+        let mut tx = self.pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+        if !lock_account(&mut tx, account_id).await? {
+            return Err(PublishError::AccountDeleted);
+        }
+        // A removal takes this lock too, so what is checked below stays true until the commit.
+        lock_workspace(&mut tx, &req.workspace_id).await?;
+        if device_removal::is_removed(&mut tx, &req.workspace_id, &req.sender_device_id).await? {
+            return Err(PublishError::DeviceRemoved);
+        }
         let row = sqlx::query(
             "INSERT INTO envelopes (
                 protocol_version, workspace_id, channel_id, message_id,
                 sender_device_id, key_epoch, nonce_b64, ciphertext_b64, signature_b64, created_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             )
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM deletions
+                 WHERE workspace_id = $2 AND channel_id = $3 AND message_id = $4)
+               AND EXISTS (
+                 SELECT 1 FROM workspaces WHERE workspace_id = $2 AND key_epoch = $6)
+             ON CONFLICT (workspace_id, message_id) DO NOTHING
              RETURNING seq_id",
         )
         .bind(i64::from(req.protocol_version))
@@ -859,9 +1137,15 @@ impl PgDb {
         .bind(&req.ciphertext_b64)
         .bind(&req.signature_b64)
         .bind(&now_str)
-        .fetch_one(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("insert envelope: {e}"))?;
+        let Some(row) = row else {
+            return Err(why_not_stored(&mut tx, req, account_id).await?);
+        };
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit envelope: {e}"))?;
         let seq_id: i64 = row.get(0);
         Ok(WireEnvelope {
             seq_id,
@@ -919,24 +1203,141 @@ impl PgDb {
         Ok(rows.iter().map(row_to_envelope).collect())
     }
 
+    /// Stores the file before checking its size, so that a slow upload does not hold the lock that
+    /// messages need too.
     pub(crate) async fn save_blob(
         &self,
         workspace_id: &str,
+        account_id: &str,
         ciphertext: &[u8],
-    ) -> Result<String, String> {
+    ) -> Result<String, SaveBlobError> {
         let blob_id = Uuid::now_v7().to_string();
-        let now = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+        if !lock_account(&mut tx, account_id).await? {
+            return Err(SaveBlobError::AccountDeleted);
+        }
         sqlx::query(
-            "INSERT INTO blobs (blob_id, workspace_id, ciphertext, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO blobs (blob_id, workspace_id, account_id, ciphertext, created_at)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&blob_id)
         .bind(workspace_id)
+        .bind(account_id)
         .bind(ciphertext)
-        .bind(&now)
-        .execute(&self.pool)
+        .bind(Timestamp::now().to_rfc3339())
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("insert blob: {e}"))?;
+        lock_workspace(&mut tx, workspace_id).await?;
+        // Sees every upload that had the lock before, and this one.
+        let with_this = read_storage(&mut *tx, workspace_id).await?;
+        if with_this.is_over_limit() {
+            tx.rollback()
+                .await
+                .map_err(|e| format!("roll back blob: {e}"))?;
+            return Err(SaveBlobError::Full(with_this.without(ciphertext.len())));
+        }
+        tx.commit().await.map_err(|e| format!("commit blob: {e}"))?;
         Ok(blob_id)
+    }
+
+    pub(crate) async fn delete_blobs(
+        &self,
+        workspace_id: &str,
+        blob_ids: &[String],
+        uploaded_by: Option<&str>,
+    ) -> Result<u64, String> {
+        sqlx::query(
+            "DELETE FROM blobs WHERE workspace_id = $1 AND blob_id = ANY($2)
+               AND ($3::text IS NULL OR account_id = $3)",
+        )
+        .bind(workspace_id)
+        .bind(blob_ids)
+        .bind(uploaded_by)
+        .execute(&self.pool)
+        .await
+        .map(|deleted| deleted.rows_affected())
+        .map_err(|e| format!("delete blobs: {e}"))
+    }
+
+    pub(crate) async fn storage(&self, workspace_id: &str) -> Result<Storage, String> {
+        read_storage(&self.pool, workspace_id).await
+    }
+
+    pub(crate) async fn add_transfer(
+        &self,
+        workspace_id: &str,
+        month: &str,
+        transfer: Transfer,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "INSERT INTO workspace_transfer AS t
+                 (workspace_id, month, uploaded_bytes, downloaded_bytes)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (workspace_id, month) DO UPDATE SET
+                 uploaded_bytes = t.uploaded_bytes + excluded.uploaded_bytes,
+                 downloaded_bytes = t.downloaded_bytes + excluded.downloaded_bytes",
+        )
+        .bind(workspace_id)
+        .bind(month)
+        .bind(transfer.uploaded_bytes)
+        .bind(transfer.downloaded_bytes)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("add transfer: {e}"))
+    }
+
+    pub(crate) async fn transfer(
+        &self,
+        workspace_id: &str,
+        month: &str,
+    ) -> Result<Transfer, String> {
+        let row = sqlx::query(
+            "SELECT uploaded_bytes, downloaded_bytes FROM workspace_transfer
+             WHERE workspace_id = $1 AND month = $2",
+        )
+        .bind(workspace_id)
+        .bind(month)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("query transfer: {e}"))?;
+        Ok(row
+            .map(|r| Transfer {
+                uploaded_bytes: r.get(0),
+                downloaded_bytes: r.get(1),
+            })
+            .unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_storage_limit(
+        &self,
+        workspace_id: &str,
+        limit_bytes: i64,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE workspaces SET storage_limit_bytes = $1 WHERE workspace_id = $2")
+            .bind(limit_bytes)
+            .bind(workspace_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("set storage limit: {e}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_blobs_created_at(
+        &self,
+        workspace_id: &str,
+        at: Timestamp,
+    ) -> Result<(), String> {
+        sqlx::query("UPDATE blobs SET created_at = $1 WHERE workspace_id = $2")
+            .bind(at.to_rfc3339())
+            .bind(workspace_id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("set blob age: {e}"))
     }
 
     pub(crate) async fn get_blob(
@@ -988,41 +1389,254 @@ impl PgDb {
             .collect())
     }
 
+    /// Deletes a channel's messages, and records it for devices that are not connected.
     pub(crate) async fn delete_channel_envelopes(
         &self,
         workspace_id: &str,
         channel_id: &str,
     ) -> Result<u64, String> {
-        let res = sqlx::query("DELETE FROM envelopes WHERE workspace_id = $1 AND channel_id = $2")
-            .bind(workspace_id)
-            .bind(channel_id)
-            .execute(&self.pool)
+        let mut tx = self.begin_numbered(workspace_id).await?;
+        let deleted = empty_channel(&mut tx, workspace_id, channel_id).await?;
+        tx.commit()
             .await
-            .map_err(|e| format!("delete channel envelopes: {e}"))?;
-        Ok(res.rows_affected())
+            .map_err(|e| format!("commit channel deletion: {e}"))?;
+        Ok(deleted)
     }
 
+    pub(crate) async fn delete_channel(
+        &self,
+        workspace_id: &str,
+        channel_id: &str,
+    ) -> Result<u64, String> {
+        let mut tx = self.begin_numbered(workspace_id).await?;
+        let deleted = empty_channel(&mut tx, workspace_id, channel_id).await?;
+        channel_keys::forget_channel(&mut tx, workspace_id, channel_id).await?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit channel deletion: {e}"))?;
+        Ok(deleted)
+    }
+
+    /// Deletes a message, and records it for devices that are not connected.
+    ///
+    /// The message may already have left the relay while devices still hold a copy. A sender who
+    /// may delete any message is believed then; others only if the message was theirs.
     pub(crate) async fn delete_envelope(
         &self,
         workspace_id: &str,
         channel_id: &str,
         message_id: &str,
+        account_id: &str,
+        allow_any_sender: bool,
     ) -> Result<bool, String> {
-        let res = sqlx::query(
-            "DELETE FROM envelopes WHERE workspace_id = $1 AND channel_id = $2 AND message_id = $3",
+        let mut tx = self.begin_numbered(workspace_id).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM envelopes
+             WHERE workspace_id = $1 AND channel_id = $2 AND message_id = $3
+               AND ($5 OR EXISTS (
+                   SELECT 1 FROM devices d
+                   WHERE d.workspace_id = envelopes.workspace_id
+                     AND d.device_id = envelopes.sender_device_id
+                     AND d.account_id = $4
+               ))",
         )
         .bind(workspace_id)
         .bind(channel_id)
         .bind(message_id)
-        .execute(&self.pool)
+        .bind(account_id)
+        .bind(allow_any_sender)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| format!("delete envelope: {e}"))?;
-        Ok(res.rows_affected() > 0)
+        .map_err(|e| format!("delete envelope: {e}"))?
+        .rows_affected()
+            > 0;
+        if deleted || allow_any_sender {
+            record_deletion(&mut tx, workspace_id, channel_id, Some(message_id)).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit message deletion: {e}"))?;
+        Ok(deleted)
+    }
+
+    pub(crate) async fn list_deletions(
+        &self,
+        workspace_id: &str,
+        channel_id: Option<&str>,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<DeletionRecord>, String> {
+        let rows = sqlx::query(
+            "SELECT deletion_id, channel_id, message_id, up_to_seq, deleted_at FROM deletions
+             WHERE workspace_id = $1 AND deletion_id > $2 AND ($3::text IS NULL OR channel_id = $3)
+             ORDER BY deletion_id LIMIT $4",
+        )
+        .bind(workspace_id)
+        .bind(after_id)
+        .bind(channel_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("list deletions: {e}"))?;
+        Ok(rows
+            .iter()
+            .map(|r| DeletionRecord {
+                deletion_id: r.get(0),
+                channel_id: r.get(1),
+                message_id: r.get(2),
+                up_to_seq: r.get(3),
+                deleted_at: parse_ts(r.get(4)),
+            })
+            .collect())
+    }
+
+    pub(crate) async fn purge_deletions(&self, before: Timestamp) -> Result<u64, String> {
+        sqlx::query("DELETE FROM deletions WHERE deleted_at < $1")
+            .bind(before.to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map(|purged| purged.rows_affected())
+            .map_err(|e| format!("purge deletions: {e}"))
+    }
+
+    /// Begins a transaction that gives a message or deletion its number.
+    ///
+    /// Postgres hands out numbers before a transaction commits. Without this lock, number 7 could
+    /// become visible before number 6, and a device that has read 7 would never ask for 6.
+    async fn begin_numbered(
+        &self,
+        workspace_id: &str,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| format!("begin: {e}"))?;
+        lock_workspace(&mut tx, workspace_id).await?;
+        Ok(tx)
     }
 }
 
-fn parse_ts(ts: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(ts).map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc))
+/// Waits for other transactions that locked this workspace, until this one ends.
+async fn lock_workspace(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    workspace_id: &str,
+) -> Result<(), String> {
+    sqlx::query("SELECT 1 FROM workspaces WHERE workspace_id = $1 FOR NO KEY UPDATE")
+        .bind(workspace_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("lock workspace: {e}"))
+}
+
+/// Only the sender of a message learns that the relay has it.
+async fn why_not_stored(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    req: &PublishEnvelopeRequest,
+    account_id: &str,
+) -> Result<PublishError, String> {
+    let own = sqlx::query(
+        "SELECT seq_id, protocol_version, workspace_id, channel_id, message_id,
+                sender_device_id, key_epoch, nonce_b64, ciphertext_b64, signature_b64, created_at
+         FROM envelopes
+         WHERE workspace_id = $1 AND message_id = $2 AND channel_id = $3
+           AND sender_device_id = $4
+           AND EXISTS (
+               SELECT 1 FROM devices
+               WHERE workspace_id = $1 AND device_id = $4 AND account_id = $5)",
+    )
+    .bind(&req.workspace_id)
+    .bind(&req.message_id)
+    .bind(&req.channel_id)
+    .bind(&req.sender_device_id)
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| format!("query own envelope: {e}"))?;
+    if let Some(row) = own {
+        return Ok(PublishError::AlreadySent(Box::new(row_to_envelope(&row))));
+    }
+    let deleted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM deletions
+             WHERE workspace_id = $1 AND channel_id = $2 AND message_id = $3)",
+    )
+    .bind(&req.workspace_id)
+    .bind(&req.channel_id)
+    .bind(&req.message_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| format!("query deletion: {e}"))?;
+    Ok(if deleted {
+        PublishError::Deleted
+    } else if device_removal::key_epoch(tx, &req.workspace_id).await? != i64::from(req.key_epoch) {
+        PublishError::KeyReplaced
+    } else {
+        PublishError::IdTaken
+    })
+}
+
+async fn read_storage(
+    executor: impl sqlx::PgExecutor<'_>,
+    workspace_id: &str,
+) -> Result<Storage, String> {
+    let row = sqlx::query(
+        "SELECT COALESCE(storage_limit_bytes, $2),
+                (SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext)), 0) FROM blobs
+                 WHERE workspace_id = $1)
+         FROM workspaces WHERE workspace_id = $1",
+    )
+    .bind(workspace_id)
+    .bind(DEFAULT_LIMIT_BYTES)
+    .fetch_one(executor)
+    .await
+    .map_err(|e| format!("query storage: {e}"))?;
+    Ok(Storage {
+        limit_bytes: row.get(0),
+        used_bytes: row.get(1),
+    })
+}
+
+async fn empty_channel(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    workspace_id: &str,
+    channel_id: &str,
+) -> Result<u64, String> {
+    let deleted = sqlx::query("DELETE FROM envelopes WHERE workspace_id = $1 AND channel_id = $2")
+        .bind(workspace_id)
+        .bind(channel_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| format!("delete channel envelopes: {e}"))?;
+    record_deletion(tx, workspace_id, channel_id, None).await?;
+    Ok(deleted.rows_affected())
+}
+
+/// Uses the message counter, because the newest messages may already have left the relay.
+async fn record_deletion(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    workspace_id: &str,
+    channel_id: &str,
+    message_id: Option<&str>,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO deletions (workspace_id, channel_id, message_id, up_to_seq, deleted_at)
+         SELECT $1, $2, $3::text,
+                (SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM envelopes_seq_id_seq),
+                $4
+         WHERE $3::text IS NULL OR NOT EXISTS (
+             SELECT 1 FROM deletions
+             WHERE workspace_id = $1 AND channel_id = $2 AND message_id = $3::text)",
+    )
+    .bind(workspace_id)
+    .bind(channel_id)
+    .bind(message_id)
+    .bind(Timestamp::now().to_rfc3339())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| format!("record deletion: {e}"))?;
+    Ok(())
+}
+
+fn parse_ts(ts: &str) -> Timestamp {
+    Timestamp::parse_rfc3339(ts).unwrap_or_else(|_| Timestamp::now())
 }
 
 fn row_to_envelope(r: &PgRow) -> WireEnvelope {
@@ -1065,6 +1679,9 @@ fn row_to_invite(r: &PgRow) -> ChannelInvite {
         joiner_label: r.get(12),
         joiner_ed25519_public_b64: r.get(13),
         joiner_x25519_public_b64: r.get(14),
+        joiner_enrollment_nonce: r.get(17),
+        joiner_enrollment_expires_at: r.get(18),
+        joiner_enrollment_signature_b64: r.get(19),
         grant,
         created_at: parse_ts(&ts),
     }

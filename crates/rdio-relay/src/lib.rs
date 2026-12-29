@@ -1,12 +1,46 @@
 //! Zero-knowledge cloud relay library entry point (re-exported for integration tests).
 
+mod account_deletion;
+mod account_deletion_routes;
+mod account_routes;
+mod activity;
+mod activity_routes;
+mod apns;
 pub mod auth;
+mod blob_routes;
+mod channel_key_routes;
+mod channel_keys;
+mod client_ip;
 pub mod db;
 mod db_pg;
 mod db_sqlite;
+mod device_ownership;
+mod device_removal;
 pub mod hub;
+mod jwt;
+mod live_feed;
+mod login_limiter;
+mod owner_key_routes;
+mod owner_keys;
+mod owner_signature;
+mod ownership;
+mod pairing;
+mod pairing_routes;
+mod publish;
+mod push;
+mod push_routes;
 pub mod routes;
+mod session;
+mod social;
+mod social_provider;
+mod social_routes;
+mod storage;
 
+pub use activity_routes::{metrics_router, MetricsToken};
+pub use client_ip::ClientIpSource;
 pub use db::RelayDb;
 pub use hub::WorkspaceHub;
-pub use routes::{build_router, AppState};
+pub use push::PushNotifier;
+pub use routes::{build_router, build_router_behind, AppState};
+pub use social::SocialSignIn;
+pub use social_provider::{Credentials, Endpoints, Provider};

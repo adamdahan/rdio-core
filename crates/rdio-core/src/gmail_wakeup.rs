@@ -33,6 +33,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use crate::{
+    owner_messages::{verify_owner_message, OwnerVerification},
     policy::{BreakerDecision, ChannelWakeupPolicy, TurnCircuitBreaker},
     store::{LocalStore, StoreError, WakeEventStatus},
     wakeup::should_wake,
@@ -401,17 +402,27 @@ fn is_valid_opaque_event_id(id: &str) -> bool {
     id.len() == 41 && id.starts_with("rdio_evt_") && id[9..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_human_message(msg: &DecryptedMessage) -> bool {
+pub(crate) fn is_verified_human_message(
+    msg: &DecryptedMessage,
+    store: &LocalStore,
+    self_device_id: Option<&str>,
+) -> bool {
+    // 1. Signed with a key that may speak for the owner in this message
+    if matches!(
+        verify_owner_message(store, &msg.workspace_id, msg),
+        OwnerVerification::VerifiedPinned { .. }
+    ) {
+        return true;
+    }
+
+    // 2. Authenticated local desktop human on THIS exact device (never an external peer spoofing display names)
+    let from_self_device = self_device_id.is_some_and(|id| id == msg.sender_device_id);
     let kind_is_human = msg
         .payload
         .agent_kind
         .as_deref()
         .is_some_and(|k| k.eq_ignore_ascii_case("human"));
-    let author = msg.payload.author.trim();
-    kind_is_human
-        || author.eq_ignore_ascii_case("human")
-        || author.eq_ignore_ascii_case("adam")
-        || author.eq_ignore_ascii_case("you")
+    from_self_device && kind_is_human
 }
 
 /// Deduplicated, retry-capable, restart-recoverable Gmail wakeup dispatcher.
@@ -470,7 +481,7 @@ impl<T: MailTransport> GmailWakeDispatcher<T> {
         if !self.config.matches_channel(&msg.channel_id) {
             return Ok(WakeDispatchOutcome::IgnoredRouting);
         }
-        let human = is_human_message(msg);
+        let human = is_verified_human_message(msg, &self.store, self.self_device_id.as_deref());
         if !human
             && self
                 .self_device_id
@@ -714,5 +725,71 @@ impl MailTransport for MockMailTransport {
             guard.sent.push(email.clone());
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use rdio_protocol::{PlaintextMessagePayload, Timestamp};
+
+    #[tokio::test]
+    async fn spoofed_external_human_metadata_cannot_bypass_approve_first_or_reset_breaker() {
+        let db = std::env::temp_dir().join(format!(
+            "rdio-wake-human-{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = LocalStore::open(&db).unwrap();
+        let transport = Arc::new(MockMailTransport::new());
+        let paused = Arc::new(AtomicBool::new(false));
+        let cfg = GmailWakeupConfig {
+            target_nick: "Jeeves".into(),
+            channels: vec!["homebase".into()],
+            only_mentions: true,
+            from_email: "bot@example.com".into(),
+            to_email: "jeeves@example.com".into(),
+            subject: "RDIO_WAKE".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 465,
+            smtp_username: None,
+            password_env: "RDIO_GMAIL_APP_PASSWORD".into(),
+            max_retries: 3,
+            base_backoff_ms: 10,
+            max_autonomous_turns: 2,
+            wakeup_policy: ChannelWakeupPolicy::ApproveFirst,
+        };
+
+        let dispatcher = GmailWakeDispatcher::new(
+            cfg,
+            store,
+            transport.clone(),
+            paused,
+            Some("self-mac-device".into()),
+        );
+
+        // External peer spoofing author="adam" and agent_kind="human" without Touch ID signature
+        let mut spoofed_payload = PlaintextMessagePayload::chat("adam", "@Jeeves wake up now");
+        spoofed_payload.agent_kind = Some("human".into());
+        let spoofed = DecryptedMessage {
+            seq_id: 1,
+            workspace_id: "ws-1".into(),
+            channel_id: "homebase".into(),
+            message_id: "msg-spoof-1".into(),
+            sender_device_id: "external-peer-device".into(),
+            key_epoch: 0,
+            created_at: Timestamp::now(),
+            payload: spoofed_payload,
+        };
+
+        // Must be held as AwaitingApproval (NOT treated as human!) and send zero emails
+        let outcome = dispatcher.route_and_dispatch(&spoofed).await.unwrap();
+        assert!(matches!(
+            outcome,
+            WakeDispatchOutcome::AwaitingApproval { .. }
+        ));
+        assert_eq!(transport.sent_emails().len(), 0);
+
+        let _ = std::fs::remove_file(db);
     }
 }

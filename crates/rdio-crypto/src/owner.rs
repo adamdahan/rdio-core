@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::error::CryptoError;
 
 const OWNER_DOMAIN: &[u8] = b"rdio-owner-v1\0";
+const OWNER_APPROVAL_DOMAIN: &[u8] = b"rdio-owner-approval-v1\0";
+const APPROVAL_REQ_HASH_DOMAIN: &[u8] = b"rdio-approval-req-v1\0";
 const GRANT_DOMAIN: &[u8] = b"rdio-grant-v1\0";
+const ENDORSEMENT_DOMAIN: &[u8] = b"rdio-owner-endorsement-v1\0";
+const ENDORSED_KEY_PROOF_DOMAIN: &[u8] = b"rdio-owner-key-proof-v1\0";
+const OWNER_KEYS_SAS_DOMAIN: &[u8] = b"rdio-owner-keys-sas-v1\0";
 const OWNER_FP_DOMAIN: &[u8] = b"rdio-owner-fp-v1\0";
 
 fn push_field(buf: &mut Vec<u8>, s: &str) {
@@ -51,6 +56,75 @@ pub fn owner_signing_payload(
     push_field(&mut out, author);
     push_field(&mut out, body);
     push_field(&mut out, command.unwrap_or(""));
+    push_field(&mut out, signed_at_rfc3339);
+    out
+}
+
+/// Computes the deterministic SHA-256 hex digest of an approval request's exact author, command,
+/// and full text body so a Touch ID `ApprovalDecision` proves cryptographically what was approved.
+#[must_use]
+pub fn approval_request_sha256_hex(
+    request_author: &str,
+    request_command: Option<&str>,
+    request_body: &str,
+) -> String {
+    let mut canonical = Vec::with_capacity(
+        APPROVAL_REQ_HASH_DOMAIN.len()
+            + request_author.len()
+            + request_command.map_or(0, str::len)
+            + request_body.len()
+            + 16,
+    );
+    canonical.extend_from_slice(APPROVAL_REQ_HASH_DOMAIN);
+    push_field(&mut canonical, request_author);
+    push_field(&mut canonical, request_command.unwrap_or(""));
+    push_field(&mut canonical, request_body);
+
+    let digest = Sha256::digest(&canonical);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Builds the domain-separated canonical bytes for a Touch ID–signed `ApprovalDecision`
+/// (`rdio-owner-approval-v1`), binding the signature to the exact `request_message_id` and
+/// `request_sha256_hex` of the approved request so neither the relay nor any peer can substitute
+/// or alter the request after signing.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn owner_approval_signing_payload(
+    workspace_id: &str,
+    channel_id: &str,
+    author: &str,
+    body: &str,
+    command: Option<&str>,
+    request_message_id: &str,
+    request_sha256_hex: &str,
+    signed_at_rfc3339: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        OWNER_APPROVAL_DOMAIN.len()
+            + workspace_id.len()
+            + channel_id.len()
+            + author.len()
+            + body.len()
+            + command.map_or(0, str::len)
+            + request_message_id.len()
+            + request_sha256_hex.len()
+            + signed_at_rfc3339.len()
+            + 40,
+    );
+    out.extend_from_slice(OWNER_APPROVAL_DOMAIN);
+    push_field(&mut out, workspace_id);
+    push_field(&mut out, channel_id);
+    push_field(&mut out, author);
+    push_field(&mut out, body);
+    push_field(&mut out, command.unwrap_or(""));
+    push_field(&mut out, request_message_id);
+    push_field(&mut out, request_sha256_hex);
     push_field(&mut out, signed_at_rfc3339);
     out
 }
@@ -101,6 +175,62 @@ pub fn grant_signing_payload(
     push_field(&mut out, if revoked { "1" } else { "0" });
     push_field(&mut out, signed_at_rfc3339);
     out
+}
+
+/// Bytes that a new device signs with its own owner key, to prove that it holds that key.
+#[must_use]
+pub fn endorsed_key_proof_payload(
+    workspace_id: &str,
+    device_id: &str,
+    owner_pubkey_b64: &str,
+) -> Vec<u8> {
+    let mut out = ENDORSED_KEY_PROOF_DOMAIN.to_vec();
+    push_field(&mut out, workspace_id);
+    push_field(&mut out, device_id);
+    push_field(&mut out, owner_pubkey_b64);
+    out
+}
+
+/// Bytes that a pinned owner key signs to endorse the owner key of another device, or to revoke it.
+#[must_use]
+pub fn owner_endorsement_signing_payload(
+    workspace_id: &str,
+    device_id: &str,
+    owner_pubkey_b64: &str,
+    label: &str,
+    revoked: bool,
+    signed_at_rfc3339: &str,
+) -> Vec<u8> {
+    let mut out = ENDORSEMENT_DOMAIN.to_vec();
+    push_field(&mut out, workspace_id);
+    push_field(&mut out, device_id);
+    push_field(&mut out, owner_pubkey_b64);
+    push_field(&mut out, label);
+    push_field(&mut out, if revoked { "1" } else { "0" });
+    push_field(&mut out, signed_at_rfc3339);
+    out
+}
+
+/// The number that two devices of one owner both show before they trust each other's owner keys.
+///
+/// Each key counts in its role, so a key that was replaced on the way changes the number on at least
+/// one screen, and so does another workspace, or another device on either side. Pass the device IDs
+/// of verified message senders, never ones that somebody only claims.
+#[must_use]
+pub fn owner_keys_safety_number(
+    workspace_id: &str,
+    mac_key: &[u8; 32],
+    mac_device_id: &str,
+    phone_key: &[u8; 32],
+    phone_device_id: &str,
+) -> String {
+    let mut bytes = OWNER_KEYS_SAS_DOMAIN.to_vec();
+    push_field(&mut bytes, workspace_id);
+    bytes.extend_from_slice(mac_key);
+    push_field(&mut bytes, mac_device_id);
+    bytes.extend_from_slice(phone_key);
+    push_field(&mut bytes, phone_device_id);
+    crate::pairing::safety_groups(&Sha256::digest(&bytes).into())
 }
 
 /// Computes a deterministic human-scannable fingerprint for a 32-byte Ed25519 owner public key

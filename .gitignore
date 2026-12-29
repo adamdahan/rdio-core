@@ -1,8 +1,10 @@
 /target
 apps/desktop/src-tauri/target
 apps/desktop/src-tauri/gen
+apps/desktop/src-tauri/binaries/
 apps/desktop/node_modules
 apps/desktop/dist
+apps/ios/Frameworks/
 data/
 *.db
 *.db-wal

@@ -24,6 +24,137 @@ const DOMAIN_PAIRING_SIG: &[u8] = b"rdio.sh/v1/pairing-sig";
 const DOMAIN_CHAN_GRANT_WRAP: &[u8] = b"rdio.sh/v1/channel-grant-wrap";
 const DOMAIN_CHAN_GRANT_AAD: &[u8] = b"rdio.sh/v1/channel-grant-aad";
 const DOMAIN_CHAN_GRANT_SIG: &[u8] = b"rdio.sh/v1/channel-grant-sig";
+const DOMAIN_INVITE_ENROLL: &[u8] = b"rdio.sh/v1/invite-enrollment";
+
+fn append_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn invite_enrollment_bytes(
+    invite_code: &str,
+    workspace_id: &str,
+    channel_id: &str,
+    pub_id: &DevicePublicIdentity,
+    label: &str,
+    nonce: &str,
+    expires_at: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(DOMAIN_INVITE_ENROLL);
+    append_len_prefixed(&mut out, invite_code.as_bytes());
+    append_len_prefixed(&mut out, workspace_id.as_bytes());
+    append_len_prefixed(&mut out, channel_id.as_bytes());
+    append_len_prefixed(&mut out, pub_id.device_id.as_bytes());
+    append_len_prefixed(&mut out, &pub_id.ed25519_public);
+    append_len_prefixed(&mut out, &pub_id.x25519_public);
+    append_len_prefixed(&mut out, label.as_bytes());
+    append_len_prefixed(&mut out, nonce.as_bytes());
+    append_len_prefixed(&mut out, expires_at.as_bytes());
+    out
+}
+
+/// Checks whether a peer X25519 public key produces a contributory Diffie-Hellman shared secret.
+fn check_x25519_public_contributory(pk: &X25519PublicKey) -> Result<(), CryptoError> {
+    let probe = EphemeralSecret::random_from_rng(OsRng);
+    if !probe.diffie_hellman(pk).was_contributory() {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
+    Ok(())
+}
+
+/// Generates a fresh 128-bit CSPRNG hex nonce (32 lowercase hex characters) for invite enrollment.
+#[must_use]
+pub fn generate_enrollment_nonce() -> String {
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Signs an external channel invite acceptance with the joiner's Ed25519 key, cryptographically
+/// binding `(invite_code, workspace_id, channel_id, ed25519_public, x25519_public, label, nonce, expires_at)`.
+#[must_use]
+pub fn sign_invite_enrollment(
+    identity: &DeviceIdentity,
+    invite_code: &str,
+    workspace_id: &str,
+    channel_id: &str,
+    label: &str,
+    nonce: &str,
+    expires_at: &str,
+) -> String {
+    let pub_id = identity.public_identity();
+    let msg = invite_enrollment_bytes(
+        invite_code,
+        workspace_id,
+        channel_id,
+        &pub_id,
+        label,
+        nonce,
+        expires_at,
+    );
+    let sig = identity.signing_key().sign(&msg);
+    B64.encode(sig.to_bytes())
+}
+
+/// Strictly verifies a joiner's signed invite enrollment before the inviter trusts the peer or
+/// seals a `ChannelKeyGrant`, rejecting modified recipient keys, mismatched scope, or
+/// non-contributory X25519 public keys.
+///
+/// # Errors
+/// Returns `CryptoError` if enrollment fields are malformed, the X25519 key is non-contributory,
+/// or the Ed25519 signature does not verify over the canonical invite enrollment payload.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_invite_enrollment(
+    joiner_pub: &DevicePublicIdentity,
+    invite_code: &str,
+    workspace_id: &str,
+    channel_id: &str,
+    label: &str,
+    nonce: &str,
+    expires_at: &str,
+    signature_b64: &str,
+) -> Result<(), CryptoError> {
+    if invite_code.trim().is_empty()
+        || workspace_id.trim().is_empty()
+        || channel_id.trim().is_empty()
+        || nonce.trim().len() < 16
+        || expires_at.trim().is_empty()
+    {
+        return Err(CryptoError::SignatureVerificationFailed);
+    }
+    let vk = joiner_pub.verifying_key()?;
+    check_x25519_public_contributory(&joiner_pub.x25519_key())?;
+
+    let sig_vec = B64
+        .decode(signature_b64)
+        .map_err(|e| CryptoError::InvalidEncoding(e.to_string()))?;
+    let sig_bytes: [u8; 64] =
+        sig_vec
+            .try_into()
+            .map_err(|v: Vec<u8>| CryptoError::InvalidKeyLength {
+                expected: 64,
+                actual: v.len(),
+            })?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = invite_enrollment_bytes(
+        invite_code,
+        workspace_id,
+        channel_id,
+        joiner_pub,
+        label,
+        nonce,
+        expires_at,
+    );
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| CryptoError::SignatureVerificationFailed)
+}
 
 /// Signed request published by a new device wishing to join a workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,8 +209,11 @@ pub fn compute_safety_number(pk_a: &[u8; 32], pk_b: &[u8; 32]) -> String {
     hasher.update(DOMAIN_PAIRING_SAS);
     hasher.update(first);
     hasher.update(second);
-    let digest = hasher.finalize();
+    safety_groups(&hasher.finalize().into())
+}
 
+/// Six groups of four digits that people can compare on two screens.
+pub(crate) fn safety_groups(digest: &[u8; 32]) -> String {
     let mut groups = Vec::with_capacity(6);
     for i in 0..6 {
         let val = u32::from_be_bytes([
@@ -122,13 +256,33 @@ pub fn create_pairing_bundle(
     workspace_key: &WorkspaceRootKey,
 ) -> Result<PairingBundle, CryptoError> {
     request.verify()?;
+    seal_workspace_key(
+        approver,
+        &request.public_identity,
+        workspace_id,
+        key_epoch,
+        workspace_key,
+    )
+}
 
+/// Encrypts `workspace_key` to `recipient`. The caller must have checked that the recipient itself
+/// signed its X25519 key.
+pub(crate) fn seal_workspace_key(
+    approver: &DeviceIdentity,
+    recipient: &DevicePublicIdentity,
+    workspace_id: &str,
+    key_epoch: u32,
+    workspace_key: &WorkspaceRootKey,
+) -> Result<PairingBundle, CryptoError> {
     let approver_id = approver.device_id();
-    let requester_id = &request.public_identity.device_id;
+    let requester_id = &recipient.device_id;
 
     let eph_secret = EphemeralSecret::random_from_rng(OsRng);
     let eph_public = X25519PublicKey::from(&eph_secret);
-    let shared = eph_secret.diffie_hellman(&request.public_identity.x25519_key());
+    let shared = eph_secret.diffie_hellman(&recipient.x25519_key());
+    if !shared.was_contributory() {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
 
     let mut wrap_key = derive_wrap_key(shared.as_bytes(), &approver_id, requester_id)?;
 
@@ -230,6 +384,9 @@ pub fn open_pairing_bundle(
 
     let eph_pk = X25519PublicKey::from(bundle.ephemeral_x25519_public);
     let shared = requester.x25519_secret().diffie_hellman(&eph_pk);
+    if !shared.was_contributory() {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
     let mut wrap_key = derive_wrap_key(
         shared.as_bytes(),
         &bundle.approver_device_id,
@@ -356,6 +513,9 @@ pub fn create_channel_key_grant(
     let eph_secret = EphemeralSecret::random_from_rng(OsRng);
     let eph_public = X25519PublicKey::from(&eph_secret);
     let shared = eph_secret.diffie_hellman(&recipient.x25519_key());
+    if !shared.was_contributory() {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
     let mut wrap_key =
         derive_channel_grant_wrap_key(shared.as_bytes(), &grantor_id, recipient_id, channel_id)?;
 
@@ -461,6 +621,9 @@ pub fn open_channel_key_grant(
 
     let eph_pk = X25519PublicKey::from(grant.ephemeral_x25519_public);
     let shared = recipient.x25519_secret().diffie_hellman(&eph_pk);
+    if !shared.was_contributory() {
+        return Err(CryptoError::KeyDerivationFailed);
+    }
     let mut wrap_key = derive_channel_grant_wrap_key(
         shared.as_bytes(),
         &grant.grantor_device_id,

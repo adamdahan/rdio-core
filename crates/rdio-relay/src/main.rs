@@ -1,7 +1,10 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use rdio_relay::{build_router, AppState, RelayDb, WorkspaceHub};
-use tracing::info;
+use rdio_relay::{
+    build_router_behind, metrics_router, AppState, ClientIpSource, MetricsToken, PushNotifier,
+    RelayDb, SocialSignIn, WorkspaceHub,
+};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -40,23 +43,55 @@ async fn main() -> anyhow::Result<()> {
         interval.tick().await;
         loop {
             interval.tick().await;
-            if let Ok((envs, blobs)) = sweep_db.purge_expired().await {
-                if envs > 0 || blobs > 0 {
-                    info!(
-                        purged_envelopes = envs,
-                        purged_blobs = blobs,
-                        "TTL sweep purged expired ciphertext"
-                    );
-                }
+            match sweep_db.purge_expired().await {
+                Ok((0, 0)) => {}
+                Ok((envs, blobs)) => info!(
+                    purged_envelopes = envs,
+                    purged_blobs = blobs,
+                    "TTL sweep purged expired ciphertext"
+                ),
+                // Expired files keep using their workspace's storage until this works again.
+                Err(e) => warn!(error = %e, "TTL sweep failed"),
+            }
+            if let Err(e) = sweep_db.purge_old_deletions().await {
+                warn!(error = %e, "deletion sweep failed");
+            }
+            // After the messages, whose senders' keys may no longer be needed.
+            if let Err(e) = sweep_db.purge_former_devices().await {
+                warn!(error = %e, "former device sweep failed");
+            }
+            if let Err(e) = sweep_db.purge_expired_pairing_requests().await {
+                warn!(error = %e, "pairing request sweep failed");
+            }
+            if let Err(e) = sweep_db
+                .add_up_activity(rdio_protocol::Timestamp::now())
+                .await
+            {
+                warn!(error = %e, "adding up daily activity failed");
+            }
+            match sweep_db.purge_expired_sessions().await {
+                Ok(0) => {}
+                Ok(purged_sessions) => info!(purged_sessions, "purged expired sessions"),
+                Err(e) => warn!(error = %e, "session sweep failed"),
             }
         }
     });
 
-    let state = AppState {
-        db,
-        hub: WorkspaceHub::default(),
-    };
-    let app = build_router(state);
+    let mut hub = WorkspaceHub::default();
+    if let Some(push) = PushNotifier::from_env(&db).map_err(anyhow::Error::msg)? {
+        info!("push notifications are on");
+        hub = hub.with_push(push);
+    } else {
+        warn!("push notifications are off: RDIO_APNS_KEY is not set");
+    }
+    let social = SocialSignIn::from_env().map_err(anyhow::Error::msg)?;
+    info!(providers = ?social.providers(), "sign-in providers");
+    let metrics = MetricsToken::from_env()
+        .map_err(anyhow::Error::msg)?
+        .map(|token| metrics_router(db.clone(), token));
+    info!(on = metrics.is_some(), "daily totals for the admin portal");
+    let state = AppState { db, hub, social };
+    let app = build_router_behind(state, client_ip_source()).merge(metrics.unwrap_or_default());
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     info!(
@@ -64,8 +99,23 @@ async fn main() -> anyhow::Result<()> {
         "rdio-relay (zero-knowledge) listening on http://{addr}"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+/// Heroku (which sets `DYNO`) routes every request through its own proxy. Other proxied hosts must
+/// opt in with `RDIO_TRUST_PROXY=true`.
+fn client_ip_source() -> ClientIpSource {
+    let opted_in = std::env::var("RDIO_TRUST_PROXY").is_ok_and(|v| v == "true");
+    if opted_in || std::env::var_os("DYNO").is_some() {
+        ClientIpSource::TrustedProxy
+    } else {
+        ClientIpSource::Socket
+    }
 }
 
 fn open_local_sqlite() -> anyhow::Result<RelayDb> {

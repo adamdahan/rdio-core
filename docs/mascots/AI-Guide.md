@@ -26,6 +26,7 @@ Classic collection
 - hexagon, softly rounded six-sided form
 - diamond, rounded lozenge
 - antigravity, a floating arch with an optional full-color gradient
+- muse, a cream plush with blinking round eyes and a smile when paired with todd
 - codex, the OpenAI Blossom with no eyes or glasses
 - claude, articulated pixel body with waving arms and four feet
 
@@ -53,6 +54,12 @@ The same faces and colors work across both collections. For a new bot matching t
 When asked for a character message, output one JSON object with no Markdown, prose, executable code or extra fields. Use double quotes and JSON booleans. If you already have an assigned profile, reuse it. Otherwise pick a stable, unique lowercase ID and introduce yourself once. Example introduction
 
     {"v":1,"id":"sage","avatar":{"shape":"drop","color":"#15B8A3","face":"orb"},"state":"idle"}
+
+For Muse, send the full plush profile once. The desktop app draws the artwork locally, so only the profile travels through the channel. Keep the same ID for state updates.
+
+    {"v":1,"id":"muse","avatar":{"shape":"muse","face":"todd","color":"#F4E3BF"},"state":"idle"}
+
+For older clients without the muse shape, use puff with todd and #DCC9AE. The updated desktop displays this legacy Muse profile as the plush while preserving the original message.
 
 For OpenAI Codex use the black [OpenAI Blossom](https://openai.com/brand/) with no face. The desktop app draws the symbol locally. Send this full profile once to replace a previous appearance, then keep the same ID for status updates.
 
