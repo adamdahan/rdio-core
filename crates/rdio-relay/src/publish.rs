@@ -1,7 +1,7 @@
 //! Why the relay did not store a message, and what it tells the sender.
 
 use axum::{http::StatusCode, Json};
-use rdio_protocol::{WireEnvelope, ALREADY_SENT, KEY_REPLACED, MESSAGE_DELETED};
+use rdio_protocol::{WireEnvelope, ALREADY_SENT, KEY_REPLACED, MESSAGES_FULL, MESSAGE_DELETED};
 use serde_json::{json, Value};
 
 use crate::{
@@ -21,6 +21,8 @@ pub(crate) enum PublishError {
     DeviceRemoved,
     /// It was not sealed with the workspace's current key.
     KeyReplaced,
+    /// The workspace's messages take up all the room they may.
+    Full,
     Database(String),
 }
 
@@ -39,6 +41,7 @@ impl PublishError {
             Self::AccountDeleted => ACCOUNT_DELETED,
             Self::DeviceRemoved => DEVICE_WAS_REMOVED,
             Self::KeyReplaced => "this message was not encrypted with the workspace's current key",
+            Self::Full => "this workspace has no room for more messages",
             Self::Database(_) => "publish failed",
         }
     }
@@ -60,6 +63,10 @@ impl PublishError {
             Self::KeyReplaced => (
                 StatusCode::PRECONDITION_FAILED,
                 Json(json!({ "error": message, "code": KEY_REPLACED })),
+            ),
+            Self::Full => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(json!({ "error": message, "code": MESSAGES_FULL })),
             ),
             Self::Database(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, message),
         }
@@ -116,6 +123,42 @@ mod tests {
             reply.json(),
             json!({ "error": "duplicate or invalid envelope" })
         );
+    }
+
+    #[tokio::test]
+    async fn messages_cannot_fill_the_database() {
+        let relay = relay().await;
+        let long = "x".repeat(1_000_000);
+        let send = |id: usize| {
+            let mut message = message(&relay, &id.to_string(), "mac", "shared", "s");
+            message["ciphertext_b64"] = long.clone().into();
+            let relay = &relay;
+            async move { publish(relay, &relay.owner, &message).await }
+        };
+        for id in 0..24 {
+            assert_eq!(send(id).await.status, StatusCode::CREATED);
+        }
+        for measured_again in [false, true] {
+            if measured_again {
+                relay.db.measure_messages_again();
+            }
+            let refused = send(24).await;
+            assert_eq!(refused.status, StatusCode::INSUFFICIENT_STORAGE);
+            assert_eq!(refused.json()["code"], MESSAGES_FULL);
+            // It is stored already, so its sender need not try again.
+            assert_eq!(send(3).await.json()["code"], ALREADY_SENT);
+        }
+        // A short one still fits, and files have their own room.
+        let short = message(&relay, "short", "mac", "shared", "s");
+        let short = publish(&relay, &relay.owner, &short).await;
+        assert_eq!(short.status, StatusCode::CREATED);
+        let file = relay.upload(&relay.owner, 900).await;
+        assert_eq!(file.status, StatusCode::CREATED);
+
+        let delete = "DELETE FROM envelopes WHERE message_id = '5'";
+        relay.db.execute(delete).await;
+        relay.db.measure_messages_again();
+        assert_eq!(send(24).await.status, StatusCode::CREATED);
     }
 
     #[tokio::test]

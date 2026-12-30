@@ -5,7 +5,8 @@
 //! again, with a new nonce and the current key.
 
 use rdio_protocol::{
-    PublishEnvelopeRequest, WireEnvelope, ALREADY_SENT, KEY_REPLACED, MESSAGE_DELETED,
+    PublishEnvelopeRequest, WireEnvelope, ALREADY_SENT, KEY_REPLACED, MESSAGES_FULL,
+    MESSAGE_DELETED,
 };
 use serde::Deserialize;
 
@@ -30,6 +31,7 @@ pub(super) fn recognize_refusal(
     let refusal = serde_json::from_str::<Refusal>(body).ok();
     match refusal.as_ref().map(|refusal| refusal.code.as_str()) {
         Some(MESSAGE_DELETED) => return Err(SyncError::MessageDeleted),
+        Some(MESSAGES_FULL) => return Err(SyncError::MessagesFull),
         Some(KEY_REPLACED) => return Err(SyncError::KeyReplaced),
         Some(ALREADY_SENT) => {
             let stored = refusal.and_then(|refusal| refusal.envelope);
@@ -122,6 +124,8 @@ mod tests {
         assert!(matches!(deleted, Err(SyncError::MessageDeleted)));
         let replaced = answer(412, &json!({ "error": "e", "code": KEY_REPLACED }));
         assert!(matches!(replaced, Err(SyncError::KeyReplaced)));
+        let full = answer(507, &json!({ "error": "e", "code": MESSAGES_FULL }));
+        assert!(matches!(full, Err(SyncError::MessagesFull)));
         let other = answer(500, &json!({ "error": "e" }));
         assert!(matches!(
             other,

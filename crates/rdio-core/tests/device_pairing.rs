@@ -14,8 +14,8 @@ use axum::{
 use rdio_core::{
     create_workspace_key,
     device_pairing::{
-        approve, decline, find_pending_device, DeclineOutcome, PairingError, PairingPeer,
-        PairingRequester,
+        approve, decline, find_pending_device, waiting_device_ids, DeclineOutcome, PairingError,
+        PairingPeer, PairingRequester,
     },
     require_workspace_key, FileKeyVault, KeyVault, LocalStore, RdioEngine, RelayClient, SyncError,
 };
@@ -270,6 +270,27 @@ async fn altered_request_is_rejected_before_approval() {
         find_pending_device(&f.relay, &f.old_engine, &f.new_identity.device_id()).await,
         Err(PairingError::Crypto(_))
     ));
+}
+
+#[tokio::test]
+async fn only_devices_that_still_wait_are_listed() {
+    const NOBODY: [&str; 0] = [];
+    let f = Fixture::start().await;
+    let waiting = || async { waiting_device_ids(&f.relay, &f.old_engine).await.unwrap() };
+    let id = f.new_identity.device_id();
+    assert_eq!(waiting().await, NOBODY);
+
+    f.requester().request("new").await.unwrap();
+    assert_eq!(waiting().await, std::slice::from_ref(&id));
+    f.let_the_request_expire();
+    assert_eq!(waiting().await, NOBODY);
+
+    f.requester().request("new").await.unwrap();
+    let pending = find_pending_device(&f.relay, &f.old_engine, &id)
+        .await
+        .unwrap();
+    approve(&f.relay, &f.old_engine, &pending).await.unwrap();
+    assert_eq!(waiting().await, NOBODY);
 }
 
 #[tokio::test]

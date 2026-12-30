@@ -107,8 +107,8 @@ enum Commands {
     },
     /// Give a new device this workspace's key after comparing Safety Numbers.
     ApproveDevice {
-        /// Device ID printed by `rdio login` on the new device.
-        device_id: String,
+        /// Device ID printed by `rdio login` on the new device. Not needed if only one is waiting.
+        device_id: Option<String>,
     },
     /// Approve a held `awaiting_approval` Gmail wake event and deliver its `RDIO_WAKE` email.
     ApproveWake {
@@ -223,7 +223,7 @@ async fn main() -> anyhow::Result<()> {
             cmd_approve_invite(&cli.data_dir, &vault, &invite_code).await
         }
         Commands::ApproveDevice { device_id } => {
-            cmd_approve_device(&cli.data_dir, &vault, &device_id).await
+            cmd_approve_device(&cli.data_dir, &vault, device_id).await
         }
         Commands::ApproveWake {
             event_id,
@@ -432,7 +432,7 @@ async fn cmd_login(
 async fn cmd_approve_device(
     data_dir: &Path,
     vault: &FileKeyVault,
-    device_id: &str,
+    device_id: Option<String>,
 ) -> anyhow::Result<()> {
     let session = vault
         .load_session()?
@@ -441,7 +441,11 @@ async fn cmd_approve_device(
     require_workspace_key(vault, &session.workspace_id)?;
     let engine = load_engine(data_dir, vault, &session)?;
     let client = RelayClient::new(&session.relay_url, Some(session.access_token));
-    pairing::approve_device(&client, &engine, device_id).await
+    let device_id = match device_id {
+        Some(id) => id,
+        None => pairing::only_waiting_device(&client, &engine).await?,
+    };
+    pairing::approve_device(&client, &engine, &device_id).await
 }
 
 async fn cmd_share(

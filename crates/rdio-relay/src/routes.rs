@@ -39,6 +39,7 @@ use crate::{
     publish::PublishError,
     push_routes,
     social::SocialSignIn,
+    storage::CreateWorkspaceError,
 };
 
 pub(crate) const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB max JSON API body
@@ -204,8 +205,25 @@ pub fn build_router_behind(state: AppState, client_ip_source: ClientIpSource) ->
         .merge(blob_routes::router())
         .layer(CorsLayer::permissive())
         .layer(Extension(client_ip_source))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(
+            |request: &axum::http::Request<axum::body::Body>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %request.method(),
+                    path = %redacted_trace_path(request.uri()),
+                )
+            },
+        ))
         .with_state(state)
+}
+
+/// Keeps capability secrets (such as push notification tickets and query tokens) out of logs.
+fn redacted_trace_path(uri: &axum::http::Uri) -> std::borrow::Cow<'_, str> {
+    let path = uri.path();
+    if path.starts_with("/v1/push/tickets/") {
+        return std::borrow::Cow::Borrowed("/v1/push/tickets/<redacted>");
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -249,7 +267,15 @@ async fn create_workspace(
         .db
         .create_workspace(&account_id, name)
         .await
-        .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "create workspace failed"))?;
+        .map_err(|e| match e {
+            CreateWorkspaceError::TooMany => err_json(
+                StatusCode::FORBIDDEN,
+                "this account has as many workspaces as it can own",
+            ),
+            CreateWorkspaceError::Database(_) => {
+                err_json(StatusCode::INTERNAL_SERVER_ERROR, "create workspace failed")
+            }
+        })?;
     Ok((StatusCode::CREATED, Json(ws)))
 }
 
@@ -1151,5 +1177,20 @@ mod tests {
         assert!(validate_publish_envelope(&bad_ch, "ws-1").is_err());
 
         assert!(validate_publish_envelope(&sample_req(), "ws-other").is_err());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn trace_path_redacts_push_tickets_and_query_tokens() {
+        let ticket_uri: axum::http::Uri =
+            "/v1/push/tickets/0123456789abcdef0123456789abcdef0123456789a?foo=bar"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            redacted_trace_path(&ticket_uri),
+            "/v1/push/tickets/<redacted>"
+        );
+        let ws_uri: axum::http::Uri = "/v1/workspaces/ws-1/ws?token=rdio_secret".parse().unwrap();
+        assert_eq!(redacted_trace_path(&ws_uri), "/v1/workspaces/ws-1/ws");
     }
 }

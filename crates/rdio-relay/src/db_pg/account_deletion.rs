@@ -226,6 +226,9 @@ mod tests {
 
         earlier.commit().await.unwrap();
         assert!(deletion.await.unwrap().unwrap().is_some());
-        assert_eq!(later.await.unwrap().unwrap_err(), ACCOUNT_DELETED);
+        assert_eq!(
+            later.await.unwrap().unwrap_err(),
+            ACCOUNT_DELETED.to_owned().into()
+        );
     }
 }

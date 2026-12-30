@@ -13,7 +13,13 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use super::*;
-use crate::{build_router, storage::DEFAULT_LIMIT_BYTES, SocialSignIn, WorkspaceHub};
+use crate::{
+    build_router,
+    storage::{
+        CreateWorkspaceError, DEFAULT_LIMIT_BYTES, MAX_OWNED_WORKSPACES, NEW_WORKSPACE_LIMIT_BYTES,
+    },
+    SocialSignIn, WorkspaceHub,
+};
 
 const LIMIT: i64 = 1_000;
 
@@ -147,7 +153,7 @@ impl Fixture {
             .await
     }
 
-    async fn upload(&self, token: &str, size: usize) -> Reply {
+    pub(crate) async fn upload(&self, token: &str, size: usize) -> Reply {
         let request = Request::post(self.url("blobs")).header(header::CONTENT_LENGTH, size);
         self.send(token, request, Body::from(vec![7; size])).await
     }
@@ -185,7 +191,7 @@ impl Fixture {
 
 pub(crate) struct Reply {
     pub(crate) status: StatusCode,
-    bytes: Bytes,
+    pub(crate) bytes: Bytes,
 }
 
 impl Reply {
@@ -193,7 +199,7 @@ impl Reply {
         serde_json::from_slice(&self.bytes).unwrap()
     }
 
-    fn blob_id(&self) -> String {
+    pub(crate) fn blob_id(&self) -> String {
         assert_eq!(self.status, StatusCode::CREATED);
         self.json()["blob_id"].as_str().unwrap().to_owned()
     }
@@ -489,4 +495,35 @@ async fn an_existing_database_gets_the_default_limit_and_keeps_its_files() {
     let by_guest = db.delete_blobs(&workspace, &ids, Some("guest")).await;
     assert_eq!(by_guest, Ok(0));
     assert_eq!(db.delete_blobs(&workspace, &ids, None).await, Ok(1));
+}
+
+#[tokio::test]
+async fn a_new_workspace_gets_the_small_limit() {
+    let relay = Fixture::new().await;
+    let (account, _) = sign_up(&relay.db, "newcomer").await;
+    let workspace = relay.db.create_workspace(&account, "New").await.unwrap();
+    let storage = relay.db.storage(&workspace.workspace_id).await.unwrap();
+    assert_eq!(storage.limit_bytes, NEW_WORKSPACE_LIMIT_BYTES);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_workspaces_are_no_way_to_more_room() {
+    let relay = Fixture::new().await;
+    let (account, token) = sign_up(&relay.db, "collector").await;
+    let attempts = (0..10).map(|_| {
+        let (db, account) = (relay.db.clone(), account.clone());
+        tokio::spawn(async move { db.create_workspace(&account, "More").await })
+    });
+    let mut created = 0;
+    for attempt in attempts.collect::<Vec<_>>() {
+        match attempt.await.unwrap() {
+            Ok(_) => created += 1,
+            Err(error) => assert_eq!(error, CreateWorkspaceError::TooMany),
+        }
+    }
+    assert_eq!(created, MAX_OWNED_WORKSPACES);
+    let request = Request::post("/v1/workspaces").header(header::CONTENT_TYPE, "application/json");
+    let body = Body::from(json!({ "name": "One more" }).to_string());
+    let refused = relay.send(&token, request, body).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
 }

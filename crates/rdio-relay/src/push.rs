@@ -6,7 +6,7 @@
 use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use rdio_protocol::WireEnvelope;
+use rdio_protocol::{Timestamp, WireEnvelope};
 use serde::Deserialize;
 use tokio::{
     sync::{mpsc, Semaphore},
@@ -15,9 +15,13 @@ use tokio::{
 use tracing::warn;
 
 use crate::{
-    apns::{Apns, ApnsConfig},
+    apns::{Apns, ApnsConfig, EXPIRY_SECS},
+    auth,
     db::RelayDb,
 };
+
+/// Maximum encrypted envelopes returned for a single push notification ticket.
+pub(crate) const MAX_TICKET_ENVELOPES: i64 = 20;
 
 /// Agents can post many messages a second, so a phone is alerted at most this often.
 const QUIET_PERIOD: Duration = Duration::from_secs(60);
@@ -77,7 +81,11 @@ pub(crate) enum PushError {
 }
 
 pub(crate) trait PushSender: Debug + Send + Sync + 'static {
-    fn send<'a>(&'a self, target: &'a PushTarget) -> BoxFuture<'a, Result<(), PushError>>;
+    fn send<'a>(
+        &'a self,
+        target: &'a PushTarget,
+        ticket: &'a str,
+    ) -> BoxFuture<'a, Result<(), PushError>>;
 }
 
 /// Hands new messages to a background task, so delivery never waits for Apple.
@@ -191,14 +199,38 @@ async fn alert(db: RelayDb, sender: Arc<dyn PushSender>, token: String, message:
     let Some(target) = targets.into_iter().find(|target| target.token == token) else {
         return;
     };
-    match sender.send(&target).await {
-        Ok(()) => {}
+    let ticket = auth::random_secret();
+    let ticket_hash = auth::hash_token(&ticket);
+    let expires_at = Timestamp::now().timestamp() + i64::try_from(EXPIRY_SECS).unwrap_or(86_400);
+    let issued = match db
+        .issue_push_ticket(&target.token, &ticket_hash, expires_at)
+        .await
+    {
+        Ok(Some(issued)) => issued,
+        Ok(None) => return,
+        Err(error) => {
+            warn!(%error, "could not create push ticket");
+            return;
+        }
+    };
+    match sender.send(&target, &ticket).await {
+        Ok(()) => {
+            if let Err(error) = db
+                .advance_push_alert_cursor(&issued.session_token_hash, issued.up_to_seq_id)
+                .await
+            {
+                warn!(%error, "could not advance push alert cursor");
+            }
+        }
         Err(PushError::Unregistered) => {
             if let Err(error) = db.delete_push_token(&target.token).await {
                 warn!(%error, "could not forget an unregistered phone");
             }
         }
-        Err(PushError::Failed(reason)) => warn!(%reason, "push alert failed"),
+        Err(PushError::Failed(reason)) => {
+            let _ = db.delete_push_ticket(&ticket_hash).await;
+            warn!(%reason, "push alert failed");
+        }
     }
 }
 
@@ -217,12 +249,18 @@ mod tests {
     #[derive(Debug, Default)]
     struct Recorder {
         sent: Mutex<Vec<String>>,
+        tickets: Mutex<Vec<String>>,
         unregistered: bool,
     }
 
     impl PushSender for Recorder {
-        fn send<'a>(&'a self, target: &'a PushTarget) -> BoxFuture<'a, Result<(), PushError>> {
+        fn send<'a>(
+            &'a self,
+            target: &'a PushTarget,
+            ticket: &'a str,
+        ) -> BoxFuture<'a, Result<(), PushError>> {
             self.sent.lock().unwrap().push(target.token.clone());
+            self.tickets.lock().unwrap().push(ticket.to_owned());
             let result = if self.unregistered {
                 Err(PushError::Unregistered)
             } else {
@@ -457,7 +495,11 @@ mod tests {
     }
 
     impl PushSender for SlowApple {
-        fn send<'a>(&'a self, _: &'a PushTarget) -> BoxFuture<'a, Result<(), PushError>> {
+        fn send<'a>(
+            &'a self,
+            _: &'a PushTarget,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<(), PushError>> {
             Box::pin(async move {
                 let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
                 self.most.fetch_max(now, Ordering::SeqCst);

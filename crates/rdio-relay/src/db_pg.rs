@@ -1,11 +1,12 @@
 mod account_deletion;
 mod activity;
+mod billing;
 mod channel_keys;
 mod device_removal;
 mod owner_keys;
 mod pairing;
 
-use std::str::FromStr;
+use std::{collections::HashSet, str::FromStr};
 
 use rdio_protocol::Timestamp;
 use rdio_protocol::{
@@ -24,13 +25,17 @@ use account_deletion::lock_account;
 use crate::{
     auth::generate_invite_code,
     auth::NO_PASSWORD,
-    db::MemberScope,
+    db::{IssuedPushTicket, MemberScope},
     device_ownership::{ReceiptError, RegisterDeviceError, ASSIGN_UNOWNED_DEVICES},
     publish::PublishError,
-    push::{NewMessage, PushTarget},
+    push::{NewMessage, PushTarget, MAX_TICKET_ENVELOPES},
     routes::ACCOUNT_DELETED,
     session::SessionCutoffs,
-    storage::{SaveBlobError, Storage, Transfer, DEFAULT_LIMIT_BYTES},
+    storage::{
+        CreateWorkspaceError, NewFile, SaveBlobError, SavedFile, Storage, Transfer,
+        DEFAULT_LIMIT_BYTES, MAX_OWNED_WORKSPACES, MESSAGE_OVERHEAD_BYTES,
+        NEW_WORKSPACE_LIMIT_BYTES,
+    },
 };
 
 #[derive(Clone)]
@@ -62,8 +67,18 @@ const PG_MIGRATIONS: &[&str] = &[
         push_token TEXT NOT NULL UNIQUE,
         environment TEXT NOT NULL,
         device_id TEXT NOT NULL,
+        last_alert_seq_id BIGINT NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS push_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        session_token_hash TEXT NOT NULL REFERENCES push_subscriptions(session_token_hash) ON DELETE CASCADE,
+        after_seq_id BIGINT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_push_tickets_session ON push_tickets(session_token_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_push_tickets_expires ON push_tickets(expires_at)",
     "CREATE TABLE IF NOT EXISTS workspaces (
         workspace_id TEXT PRIMARY KEY,
         owner_account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
@@ -181,6 +196,8 @@ const PG_MIGRATIONS: &[&str] = &[
     "ALTER TABLE devices ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'unknown'",
     "ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS storage_limit_bytes BIGINT",
     "ALTER TABLE blobs ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE blobs ADD COLUMN IF NOT EXISTS stored_bytes BIGINT",
+    "ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_alert_seq_id BIGINT NOT NULL DEFAULT 0",
 ];
 
 impl PgDb {
@@ -203,7 +220,8 @@ impl PgDb {
             .chain(pairing::MIGRATIONS)
             .chain(device_removal::MIGRATIONS)
             .chain(owner_keys::MIGRATIONS)
-            .chain(crate::activity::SCHEMA);
+            .chain(crate::activity::SCHEMA)
+            .chain(crate::billing::SCHEMA);
         for stmt in migrations {
             sqlx::query(stmt)
                 .execute(&pool)
@@ -467,8 +485,8 @@ impl PgDb {
         .map_err(|e| format!("replace push subscription: {e}"))?;
         sqlx::query(
             "INSERT INTO push_subscriptions
-                 (session_token_hash, push_token, environment, device_id, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+                 (session_token_hash, push_token, environment, device_id, last_alert_seq_id, created_at)
+             VALUES ($1, $2, $3, $4, COALESCE((SELECT MAX(seq_id) FROM envelopes), 0), $5)",
         )
         .bind(token_hash)
         .bind(&target.token)
@@ -511,7 +529,13 @@ impl PgDb {
              JOIN sessions s ON s.token_hash = p.session_token_hash
              JOIN workspace_members m ON m.account_id = s.account_id
              WHERE m.workspace_id = $1 AND COALESCE(m.channel_scope, '') IN ('', $2)
-               AND p.device_id <> $3 AND s.last_used_at > $4",
+               AND p.device_id <> $3 AND s.last_used_at > $4
+               AND NOT EXISTS (
+                   SELECT 1 FROM devices d
+                   WHERE d.workspace_id = m.workspace_id
+                     AND d.device_id = p.device_id
+                     AND d.removed_at IS NOT NULL
+               )",
         )
         .bind(&message.workspace_id)
         .bind(&message.channel_id)
@@ -524,6 +548,190 @@ impl PgDb {
             .into_iter()
             .map(|(token, environment)| PushTarget::from_row(token, &environment))
             .collect())
+    }
+
+    pub(crate) async fn issue_push_ticket(
+        &self,
+        push_token: &str,
+        ticket_hash: &str,
+        now: Timestamp,
+        expires_at: i64,
+        cutoffs: &SessionCutoffs,
+    ) -> Result<Option<IssuedPushTicket>, String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("begin push ticket: {e}"))?;
+        let _ = sqlx::query("DELETE FROM push_tickets WHERE expires_at <= $1")
+            .bind(now.timestamp())
+            .execute(&mut *tx)
+            .await;
+        let sub: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT p.session_token_hash, p.last_alert_seq_id, p.device_id, s.account_id
+             FROM push_subscriptions p
+             JOIN sessions s ON s.token_hash = p.session_token_hash
+             WHERE p.push_token = $1 AND s.last_used_at > $2",
+        )
+        .bind(push_token)
+        .bind(&cutoffs.expired)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("lookup push subscription: {e}"))?;
+        let Some((session_token_hash, after_seq_id, device_id, account_id)) = sub else {
+            return Ok(None);
+        };
+        let up_to_seq_id: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(e.seq_id), $3)
+             FROM envelopes e
+             JOIN workspace_members m
+               ON m.workspace_id = e.workspace_id
+              AND m.account_id = $1
+             WHERE e.seq_id > $3
+               AND COALESCE(m.channel_scope, '') IN ('', e.channel_id)
+               AND e.sender_device_id <> $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM devices d
+                   WHERE d.workspace_id = e.workspace_id
+                     AND d.device_id = $2
+                     AND d.removed_at IS NOT NULL
+               )",
+        )
+        .bind(&account_id)
+        .bind(&device_id)
+        .bind(after_seq_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("compute push cursor: {e}"))?;
+        sqlx::query(
+            "INSERT INTO push_tickets
+                 (ticket_hash, session_token_hash, after_seq_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(ticket_hash)
+        .bind(&session_token_hash)
+        .bind(after_seq_id)
+        .bind(now.to_rfc3339())
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("insert push ticket: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit push ticket: {e}"))?;
+        Ok(Some(IssuedPushTicket {
+            session_token_hash,
+            up_to_seq_id,
+        }))
+    }
+
+    pub(crate) async fn advance_push_alert_cursor(
+        &self,
+        session_token_hash: &str,
+        up_to_seq_id: i64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE push_subscriptions
+             SET last_alert_seq_id = GREATEST(last_alert_seq_id, $2)
+             WHERE session_token_hash = $1",
+        )
+        .bind(session_token_hash)
+        .bind(up_to_seq_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("advance push alert cursor: {e}"))
+    }
+
+    pub(crate) async fn delete_push_ticket(&self, ticket_hash: &str) -> Result<(), String> {
+        sqlx::query("DELETE FROM push_tickets WHERE ticket_hash = $1")
+            .bind(ticket_hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("delete push ticket: {e}"))
+    }
+
+    pub(crate) async fn push_ticket_envelopes(
+        &self,
+        ticket_hash: &str,
+        now_secs: i64,
+        cutoffs: &SessionCutoffs,
+    ) -> Result<Option<Vec<WireEnvelope>>, String> {
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT t.after_seq_id, p.device_id, s.account_id
+             FROM push_tickets t
+             JOIN push_subscriptions p ON p.session_token_hash = t.session_token_hash
+             JOIN sessions s ON s.token_hash = p.session_token_hash
+             WHERE t.ticket_hash = $1
+               AND t.expires_at > $2
+               AND s.last_used_at > $3",
+        )
+        .bind(ticket_hash)
+        .bind(now_secs)
+        .bind(&cutoffs.expired)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("lookup push ticket: {e}"))?;
+        let Some((after_seq_id, device_id, account_id)) = row else {
+            return Ok(None);
+        };
+        let device_fully_removed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM devices
+                 WHERE device_id = $1 AND account_id = $2 AND removed_at IS NOT NULL
+             ) AND NOT EXISTS(
+                 SELECT 1 FROM devices
+                 WHERE device_id = $1 AND account_id = $2 AND removed_at IS NULL
+             )",
+        )
+        .bind(&device_id)
+        .bind(&account_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("check removed push device: {e}"))?;
+        if device_fully_removed {
+            return Ok(None);
+        }
+        let rows = sqlx::query(
+            "SELECT e.seq_id, e.protocol_version, e.workspace_id, e.channel_id, e.message_id,
+                    e.sender_device_id, e.key_epoch, e.nonce_b64, e.ciphertext_b64,
+                    e.signature_b64, e.created_at
+             FROM envelopes e
+             JOIN workspace_members m
+               ON m.workspace_id = e.workspace_id
+              AND m.account_id = $1
+             WHERE e.seq_id > $2
+               AND COALESCE(m.channel_scope, '') IN ('', e.channel_id)
+               AND e.sender_device_id <> $3
+               AND NOT EXISTS (
+                   SELECT 1 FROM devices d
+                   WHERE d.workspace_id = e.workspace_id
+                     AND d.device_id = $3
+                     AND d.removed_at IS NOT NULL
+               )
+             ORDER BY e.seq_id DESC
+             LIMIT $4",
+        )
+        .bind(&account_id)
+        .bind(after_seq_id)
+        .bind(&device_id)
+        .bind(MAX_TICKET_ENVELOPES)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("query push ticket envelopes: {e}"))?;
+        let mut envelopes: Vec<WireEnvelope> = rows.iter().map(row_to_envelope).collect();
+        envelopes.reverse();
+        Ok(Some(envelopes))
+    }
+
+    pub(crate) async fn purge_expired_push_tickets(&self, now_secs: i64) -> Result<u64, String> {
+        sqlx::query("DELETE FROM push_tickets WHERE expires_at <= $1")
+            .bind(now_secs)
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(|e| format!("sweep push tickets: {e}"))
     }
 
     pub(crate) async fn purge_expired_sessions(
@@ -542,7 +750,7 @@ impl PgDb {
         &self,
         account_id: &str,
         name: &str,
-    ) -> Result<WorkspaceSummary, String> {
+    ) -> Result<WorkspaceSummary, CreateWorkspaceError> {
         let workspace_id = Uuid::now_v7().to_string();
         let now = Timestamp::now();
         let now_str = now.to_rfc3339();
@@ -552,15 +760,32 @@ impl PgDb {
             .await
             .map_err(|e| format!("begin tx: {e}"))?;
         if !lock_account(&mut tx, account_id).await? {
-            return Err(ACCOUNT_DELETED.into());
+            return Err(ACCOUNT_DELETED.to_owned().into());
+        }
+        // One at a time, so that requests at the same time are counted too.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('new workspace ' || $1, 0))")
+            .bind(account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("lock owned workspaces: {e}"))?;
+        let owned: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE owner_account_id = $1")
+                .bind(account_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("count workspaces: {e}"))?;
+        if owned >= MAX_OWNED_WORKSPACES {
+            return Err(CreateWorkspaceError::TooMany);
         }
         sqlx::query(
-            "INSERT INTO workspaces (workspace_id, owner_account_id, name, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO workspaces (workspace_id, owner_account_id, name, created_at, storage_limit_bytes)
+             VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(&workspace_id)
         .bind(account_id)
         .bind(name)
         .bind(&now_str)
+        .bind(NEW_WORKSPACE_LIMIT_BYTES)
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("insert workspace: {e}"))?;
@@ -731,9 +956,10 @@ impl PgDb {
                     .execute(&self.pool)
                     .await
                     .map_err(|e| format!("sweep envelopes: {e}"))?;
-            let b = sqlx::query("DELETE FROM blobs WHERE workspace_id = $1 AND created_at < $2")
+            let b = sqlx::query(crate::billing::DELETE_EXPIRED_FILES)
                 .bind(&ws_id)
                 .bind(&cutoff)
+                .bind(Timestamp::now().timestamp())
                 .execute(&self.pool)
                 .await
                 .map_err(|e| format!("sweep blobs: {e}"))?;
@@ -1097,6 +1323,34 @@ impl PgDb {
             .ok_or_else(|| "invite disappeared".into())
     }
 
+    pub(crate) async fn message_bytes(&self, workspace_id: &str) -> Result<i64, String> {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext_b64) + $2), 0)::BIGINT
+             FROM envelopes WHERE workspace_id = $1",
+        )
+        .bind(workspace_id)
+        .bind(MESSAGE_OVERHEAD_BYTES)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("measure messages: {e}"))
+    }
+
+    pub(crate) async fn has_message(
+        &self,
+        workspace_id: &str,
+        message_id: &str,
+    ) -> Result<bool, String> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM envelopes WHERE workspace_id = $1 AND message_id = $2)",
+        )
+        .bind(workspace_id)
+        .bind(message_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("query message: {e}"))
+    }
+
     pub(crate) async fn insert_envelope(
         &self,
         req: &PublishEnvelopeRequest,
@@ -1209,22 +1463,24 @@ impl PgDb {
         &self,
         workspace_id: &str,
         account_id: &str,
-        ciphertext: &[u8],
+        file: NewFile<'_>,
     ) -> Result<String, SaveBlobError> {
+        let (ciphertext, stored_bytes) = file.columns();
         let blob_id = Uuid::now_v7().to_string();
         let mut tx = self.pool.begin().await.map_err(|e| format!("begin: {e}"))?;
         if !lock_account(&mut tx, account_id).await? {
             return Err(SaveBlobError::AccountDeleted);
         }
         sqlx::query(
-            "INSERT INTO blobs (blob_id, workspace_id, account_id, ciphertext, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO blobs (blob_id, workspace_id, account_id, ciphertext, created_at, stored_bytes)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(&blob_id)
         .bind(workspace_id)
         .bind(account_id)
         .bind(ciphertext)
         .bind(Timestamp::now().to_rfc3339())
+        .bind(stored_bytes)
         .execute(&mut *tx)
         .await
         .map_err(|e| format!("insert blob: {e}"))?;
@@ -1235,7 +1491,7 @@ impl PgDb {
             tx.rollback()
                 .await
                 .map_err(|e| format!("roll back blob: {e}"))?;
-            return Err(SaveBlobError::Full(with_this.without(ciphertext.len())));
+            return Err(SaveBlobError::Full(with_this.without(file.size())));
         }
         tx.commit().await.map_err(|e| format!("commit blob: {e}"))?;
         Ok(blob_id)
@@ -1344,15 +1600,26 @@ impl PgDb {
         &self,
         workspace_id: &str,
         blob_id: &str,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let row =
-            sqlx::query("SELECT ciphertext FROM blobs WHERE workspace_id = $1 AND blob_id = $2")
-                .bind(workspace_id)
-                .bind(blob_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| format!("get blob: {e}"))?;
-        Ok(row.map(|r| r.get(0)))
+    ) -> Result<Option<SavedFile>, String> {
+        let row = sqlx::query(
+            "SELECT ciphertext, stored_bytes FROM blobs WHERE workspace_id = $1 AND blob_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(blob_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("get blob: {e}"))?;
+        Ok(row.map(|r| SavedFile::from_columns(r.get(0), r.get(1))))
+    }
+
+    /// Those of `blob_ids` that are in the database.
+    pub(crate) async fn known_blobs(&self, blob_ids: &[String]) -> Result<HashSet<String>, String> {
+        sqlx::query_scalar::<_, String>("SELECT blob_id FROM blobs WHERE blob_id = ANY($1)")
+            .bind(blob_ids)
+            .fetch_all(&self.pool)
+            .await
+            .map(HashSet::from_iter)
+            .map_err(|e| format!("query blobs: {e}"))
     }
 
     pub(crate) async fn list_channels(
@@ -1578,8 +1845,11 @@ async fn read_storage(
     workspace_id: &str,
 ) -> Result<Storage, String> {
     let row = sqlx::query(
-        "SELECT COALESCE(storage_limit_bytes, $2),
-                (SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext)), 0) FROM blobs
+        "SELECT GREATEST(
+                    COALESCE(storage_limit_bytes, $2),
+                    (SELECT storage_bytes FROM workspace_billing WHERE workspace_id = $1)),
+                (SELECT COALESCE(SUM(COALESCE(stored_bytes, OCTET_LENGTH(ciphertext))), 0)::BIGINT
+                 FROM blobs
                  WHERE workspace_id = $1)
          FROM workspaces WHERE workspace_id = $1",
     )

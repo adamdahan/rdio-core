@@ -10,7 +10,10 @@ use rdio_protocol::{OwnerKeyEndorsement, PlaintextAttachmentRef};
 use uuid::Uuid;
 
 use super::*;
-use crate::{mcp::messaging::format_mcp_line, RdioEngine};
+use crate::{
+    mcp::messaging::{format_mcp_line, wait_for_approval_decision},
+    RdioEngine,
+};
 
 /// An agent's Mac that pinned one owner key, which endorsed the key of an iPhone.
 struct Host {
@@ -293,4 +296,35 @@ fn an_endorsed_key_wakes_nobody_through_gmail_without_a_request() {
     assert!(!is_human(&host.phone, &order));
     assert!(is_human(&host.mac, &order));
     assert!(is_human(&host.phone, &answer(&host.request())));
+}
+
+#[tokio::test]
+async fn a_waiting_agent_hears_every_device_of_the_owner() {
+    let host = Host::new();
+    for key in [&host.mac, &host.phone] {
+        for (approved, expected) in [(true, "APPROVED"), (false, "DENIED")] {
+            let mut request = serde_json::to_value(host.request().payload).unwrap();
+            // Versions before this one could ask for the Mac alone.
+            request["required_owner_tier"] = "pinned_mac_only".into();
+            let request = host.receive("general", &serde_json::from_value(request).unwrap());
+            let decision = approval_decision("adam", None, approved, &request);
+            let hash = decision.approval_binding.clone().unwrap();
+            let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+            let decision = signed(key, "general", decision);
+            tx.send(host.receive("general", &decision)).unwrap();
+            let result = wait_for_approval_decision(
+                &host.engine,
+                &mut rx,
+                "general",
+                "deploy",
+                &request.message_id,
+                &hash.request_sha256_hex,
+                None,
+                std::time::Duration::from_millis(100),
+            )
+            .await;
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(expected), "{text}");
+        }
+    }
 }

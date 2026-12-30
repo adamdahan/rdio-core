@@ -8,7 +8,8 @@ use std::{
 use anyhow::{bail, Context};
 use rdio_core::{
     device_pairing::{
-        approve, decline, find_pending_device, DeclineOutcome, PairingOffer, PairingRequester,
+        approve, decline, find_pending_device, waiting_device_ids, DeclineOutcome, PairingOffer,
+        PairingRequester,
     },
     join_request::JoinRequest,
     FileKeyVault, RdioEngine, RelayClient,
@@ -70,6 +71,26 @@ async fn finish_pairing(
     offer.accept_with_history(requester.relay(), vault).await?;
     println!("Paired. The workspace key is saved on this device.");
     Ok(approver)
+}
+
+/// The device to approve when no ID was given. Phones don't show theirs.
+pub(crate) async fn only_waiting_device(
+    relay: &RelayClient,
+    engine: &RdioEngine,
+) -> anyhow::Result<String> {
+    let mut ids = waiting_device_ids(relay, engine).await?;
+    if ids.len() > 1 {
+        println!("Several devices are waiting:");
+        for id in &ids {
+            match find_pending_device(relay, engine, id).await {
+                Ok(device) => println!("  {}  {}", device.peer().device_id, device.peer().label),
+                Err(e) => println!("  one that can't be verified: {e}"),
+            }
+        }
+        bail!("choose one with `rdio approve-device <DEVICE_ID>`");
+    }
+    ids.pop()
+        .context("no device is waiting; start pairing on the new device first, then try again")
 }
 
 /// Shows a waiting device's Safety Number and sends it the workspace key once the user confirms.

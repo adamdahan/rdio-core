@@ -26,9 +26,11 @@ pub use keys::{
     WorkspaceRootKey,
 };
 pub use owner::{
-    approval_request_sha256_hex, decode_owner_pubkey, endorsed_key_proof_payload,
-    grant_signing_payload, owner_approval_signing_payload, owner_endorsement_signing_payload,
-    owner_key_fingerprint, owner_keys_safety_number, owner_signing_payload, verify_owner_signature,
+    approval_request_sha256_hex, decode_owner_pubkey, decode_sealed_owner_challenge,
+    endorsed_key_proof_payload, grant_signing_payload, hardware_challenge_message,
+    new_hardware_challenge, owner_approval_signing_payload, owner_endorsement_signing_payload,
+    owner_key_fingerprint, owner_keys_safety_number, owner_signing_payload, seal_new_owner_key,
+    sign_with_owner_seed, sign_with_sealed_owner_key, verify_owner_signature, SealedOwnerKey,
 };
 pub use pairing::{
     compute_safety_number, create_channel_key_grant, create_pairing_bundle,

@@ -252,6 +252,15 @@ impl PendingDevice {
     }
 }
 
+/// The IDs of the devices that ask for this workspace's key. Nothing about them is verified yet.
+pub async fn waiting_device_ids(
+    relay: &RelayClient,
+    engine: &RdioEngine,
+) -> Result<Vec<String>, PairingError> {
+    let requests = relay.list_pairing_requests(engine.workspace_id()).await?;
+    Ok(requests.into_iter().map(|r| r.device_id).collect())
+}
+
 /// Finds and verifies the pairing request from `device_id`.
 pub async fn find_pending_device(
     relay: &RelayClient,

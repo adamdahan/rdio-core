@@ -281,6 +281,13 @@ async fn mac_removes_lost_device_and_remaining_phone_syncs_and_reads_new_message
     assert!(bodies.contains(&"before removal".to_owned()));
     assert!(bodies.contains(&"after removal".to_owned()));
 
+    // Notifications no longer accept the lost device either, and use the new key.
+    let access = phone.engine.reading_access().unwrap();
+    let writers: Vec<_> = access.senders.iter().map(|d| &d.device_id).collect();
+    assert!(writers.contains(&&mac.engine.device_id()));
+    assert!(!writers.contains(&&lost.engine.device_id()));
+    assert!(access.keys.iter().all(|(_, epoch, _)| *epoch == 1));
+
     // Restarting phone from its vault keeps epoch 1 and rejects late epoch-0 envelopes from lost.
     let restarted = phone.restart();
     assert_eq!(restarted.key_epoch(), 1);

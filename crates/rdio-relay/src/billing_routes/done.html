@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>Back to rdio</title>
+    <style>
+      body {
+        display: grid;
+        min-height: 100vh;
+        margin: 0;
+        place-content: center;
+        justify-items: center;
+        box-sizing: border-box;
+        padding: 24px;
+        color: #17171b;
+        background:
+          radial-gradient(ellipse at 85% 18%, #ffeadc, transparent 49%),
+          radial-gradient(ellipse at 12% 95%, #cee5ff, transparent 55%),
+          linear-gradient(145deg, #e7e6ff, #faeff5 62%, #d9d3ff);
+        font: 16px/1.5 system-ui, sans-serif;
+        text-align: center;
+      }
+      main {
+        box-sizing: border-box;
+        width: min(420px, 100%);
+        padding: 40px 36px 36px;
+        border-radius: 22px;
+        background: #fff;
+        box-shadow: 0 30px 72px -24px #24235438, 0 0 0 1px #2b183014;
+      }
+      strong {
+        font: bold 17px ui-monospace, Menlo, Consolas, monospace;
+        letter-spacing: -1px;
+      }
+      strong span,
+      p {
+        color: #646671;
+      }
+      h1 {
+        margin: 22px 0 6px;
+        font-size: 27px;
+        line-height: 1.15;
+        letter-spacing: -0.9px;
+      }
+      p {
+        margin: 0;
+      }
+      a {
+        display: block;
+        margin-top: 26px;
+        padding: 12px 18px;
+        border-radius: 11px;
+        background: #17171b;
+        color: #fff;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      a:hover {
+        background: #33333a;
+      }
+      a:focus-visible {
+        outline: 3px solid #4994ed;
+        outline-offset: 2px;
+      }
+      [hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <strong>rdio<span>.sh</span></strong>
+      <h1 id="title">Go back to rdio.</h1>
+      <p>Your workspace is waiting in the app. You can close this page.</p>
+      <a id="open" href="rdio://open" hidden>Open rdio</a>
+    </main>
+    <script>
+      // People also come here without paying, when they cancel or were only looking at their plan.
+      if (new URLSearchParams(location.search).has('paid')) {
+        document.getElementById('title').textContent = 'You’re all set.';
+      }
+      // Only the Mac app can be opened from a page so far.
+      document.getElementById('open').hidden = !navigator.userAgent.includes('Macintosh');
+    </script>
+  </body>
+</html>

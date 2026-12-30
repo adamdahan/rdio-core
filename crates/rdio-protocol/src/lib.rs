@@ -711,10 +711,6 @@ pub struct PlaintextMessagePayload {
     /// Optional `message_id` of an earlier open approval request explicitly superseded by this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_message_id: Option<String>,
-    /// Optional required owner verification tier for an approval request (`"any_owner"` default,
-    /// or `"pinned_mac_only"` when the executor only accepts a directly pinned Mac Touch ID key).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_owner_tier: Option<String>,
     /// Optional endorsement of another device's owner key. Sent as `MessageKind::Status`, because
     /// older versions cannot read messages of a kind they do not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,7 +756,6 @@ impl PlaintextMessagePayload {
             approval_scope_key: None,
             approval_head_sha: None,
             supersedes_message_id: None,
-            required_owner_tier: None,
             owner_endorsement: None,
             owner_key_offer: None,
         }
@@ -1326,6 +1321,9 @@ pub const KEY_REPLACED: &str = "key_replaced";
 /// The `code` in the error body when a file does not fit in the workspace. For full members the
 /// body also has `used_bytes` and `limit_bytes`.
 pub const STORAGE_FULL: &str = "storage_full";
+
+/// The `code` of the relay's answer to a message that a workspace has no room for.
+pub const MESSAGES_FULL: &str = "messages_full";
 
 /// How much of its file storage a workspace uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,8 @@ mod device_removal;
 mod owner_keys;
 mod shared_keys;
 
+pub use shared_keys::ReadingAccess;
+
 use std::{
     collections::HashMap,
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard},

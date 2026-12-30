@@ -50,8 +50,8 @@ pub use store::{
     WakeEventStatus, LOCAL_WORKSPACE,
 };
 pub use sync::{
-    decode_device_public, CatchUpReport, LostAccess, RelayClient, SyncEnvelopePage, SyncError,
-    MAX_FILE_BYTES,
+    decode_device_public, Billing, CatchUpReport, LostAccess, RelayClient, StorageOffer,
+    StoragePlans, StorageSubscription, SyncEnvelopePage, SyncError, MAX_FILE_BYTES,
 };
 pub use updater::{
     check_for_update, current_platform_keys, download_verified_update, hash_installer_file,

@@ -1,10 +1,13 @@
 mod access;
 mod account_deletion;
+mod billing;
 mod channel_keys;
 mod device_removal;
 mod pairing;
 mod retry;
 mod storage;
+
+pub use billing::{Billing, StorageOffer, StoragePlans, StorageSubscription};
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -50,6 +53,11 @@ pub enum SyncError {
     /// Guests are not told the amounts, in bytes.
     #[error("{}", storage::storage_full_message(*used_and_limit))]
     StorageFull { used_and_limit: Option<(i64, i64)> },
+    #[error(
+        "This workspace has no room for more messages. \
+         Clear the history of a channel, or wait for older messages to expire."
+    )]
+    MessagesFull,
     #[error("the relay does not have this file")]
     FileNotOnRelay,
     #[error("This message was already sent, and then deleted.")]
@@ -73,6 +81,8 @@ pub enum SyncError {
     /// The device was approved, declined or cancelled meanwhile, or stopped waiting.
     #[error("This device is no longer asking to be paired.")]
     PairingRequestClosed,
+    #[error("The relay did not answer with a page of Stripe.")]
+    NotStripe,
 }
 
 impl SyncError {

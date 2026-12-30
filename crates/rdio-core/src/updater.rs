@@ -41,17 +41,19 @@ pub const ENV_UPDATE_PUBKEY_B64: &str = "RDIO_UPDATE_PUBKEY_B64";
 /// Debug-only environment variable to provide a local test backup Ed25519 release public key (base64).
 pub const ENV_UPDATE_BACKUP_PUBKEY_B64: &str = "RDIO_UPDATE_BACKUP_PUBKEY_B64";
 
-/// Compiled-in live update manifest URL. Intentionally `None` until Adam explicitly approves a
-/// public release endpoint (#2607).
-pub const DEFAULT_UPDATE_MANIFEST_URL: Option<&str> = None;
+/// Compiled-in live update manifest URL, approved by Adam (#7970).
+pub const DEFAULT_UPDATE_MANIFEST_URL: Option<&str> = Some("https://downloads.rdio.sh/latest.json");
 
-/// Compiled-in active Ed25519 release signing public key (base64). Intentionally `None` until
-/// offline release signing keys are provisioned (see `docs/RELEASE-UPDATER-POLICY.md`).
-pub const DEFAULT_RELEASE_PUBKEY_B64: Option<&str> = None;
+/// Compiled-in active Ed25519 release signing public key (base64), `release-27d5-6ceb-7bbe`. See
+/// `docs/RELEASE-UPDATER-POLICY.md` before changing it: installed apps trust only what they shipped
+/// with.
+pub const DEFAULT_RELEASE_PUBKEY_B64: Option<&str> =
+    Some("hJ9ot8gMBGHOl7KyTYINk7OhwV+R5F9Y762qPuUq1lg=");
 
-/// Compiled-in backup Ed25519 release signing public key (base64) for seamless key rotation and
-/// emergency recovery without stranding existing installs. Intentionally `None` until provisioned.
-pub const DEFAULT_BACKUP_RELEASE_PUBKEY_B64: Option<&str> = None;
+/// Compiled-in backup Ed25519 release signing public key (base64), `release-4921-2990-309c`, for
+/// seamless key rotation and emergency recovery without stranding existing installs.
+pub const DEFAULT_BACKUP_RELEASE_PUBKEY_B64: Option<&str> =
+    Some("/gPrGN9wXUTBL4QnW0J4dBl3M0+uEahcRHRmOxmPpOM=");
 
 /// Recommended signed manifest lifetime (30 days from `published_at`).
 pub const DEFAULT_MANIFEST_TTL_DAYS: i64 = 30;
@@ -898,8 +900,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn release_mode_ignores_env_overrides_and_stays_disabled() {
+    #[test]
+    fn release_mode_ignores_env_overrides() {
         let sk = generate_release_signing_key();
         let backup_sk = generate_release_signing_key();
         let key_b64 = B64.encode(sk.verifying_key().to_bytes());
@@ -912,13 +914,18 @@ mod tests {
             Some(&key_b64),
             Some(&backup_b64),
         );
-        assert_eq!(release_cfg.manifest_url, None);
-        assert_eq!(release_cfg.release_pubkey_b64, None);
-        assert_eq!(release_cfg.backup_release_pubkey_b64, None);
-        assert!(!release_cfg.is_configured());
-        assert!(!release_cfg.has_trusted_pubkey());
-        let out = check_for_update(&release_cfg).await.unwrap();
-        assert!(matches!(out, UpdateCheckOutcome::Disabled { .. }));
+        assert_eq!(
+            release_cfg.manifest_url.as_deref(),
+            DEFAULT_UPDATE_MANIFEST_URL
+        );
+        assert_eq!(
+            release_cfg.release_pubkey_b64.as_deref(),
+            DEFAULT_RELEASE_PUBKEY_B64
+        );
+        assert_eq!(
+            release_cfg.backup_release_pubkey_b64.as_deref(),
+            DEFAULT_BACKUP_RELEASE_PUBKEY_B64
+        );
 
         // Debug mode (allow_env_override = true) allows local test overrides for active + backup keys.
         let debug_cfg = UpdaterConfig::from_sources_with_backup(

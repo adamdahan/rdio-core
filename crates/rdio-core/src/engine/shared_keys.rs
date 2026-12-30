@@ -22,6 +22,14 @@ use crate::{
     workspace_keys::{FormerKey, WorkspaceKeys},
 };
 
+/// See [`RdioEngine::reading_access`].
+#[derive(Debug, Default)]
+pub struct ReadingAccess {
+    /// Channel, epoch and key.
+    pub keys: Vec<(String, u32, ChannelKey)>,
+    pub senders: Vec<DevicePublicIdentity>,
+}
+
 impl RdioEngine {
     /// Installs the channel keys that this device has saved. A device with the workspace's own key
     /// is a full member; a guest has only a random one in its place.
@@ -212,6 +220,28 @@ impl RdioEngine {
             keys.current()
                 .derive_channel_key(&self.workspace_id, channel_id, keys.epoch())?;
         Ok((keys.epoch(), key))
+    }
+
+    /// What it takes to read new messages without this engine: the current key of each channel that
+    /// has messages, and the devices that may write. Leaves out locked channels and removed devices.
+    pub fn reading_access(&self) -> Result<ReadingAccess, EngineError> {
+        let mut access = ReadingAccess::default();
+        for (channel_id, _) in self.store.list_channels()? {
+            match self.sealing_key(&channel_id) {
+                Ok((epoch, key)) => access.keys.push((channel_id, epoch, key)),
+                Err(EngineError::ChannelLocked(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (device, _) in self.store.list_peers()? {
+            let removed = self
+                .store
+                .removed_with_epoch(&self.workspace_id, &device.device_id)?;
+            if removed.is_none() {
+                access.senders.push(device);
+            }
+        }
+        Ok(access)
     }
 
     /// The random key of a shared channel, for guests, and its epoch. Never the one derived from

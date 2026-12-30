@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// Apple accepts a signed token for an hour, and refuses frequent new ones.
 const TOKEN_LIFETIME_SECS: u64 = 50 * 60;
 /// Apple keeps trying a phone that is off for this long.
-const EXPIRY_SECS: u64 = 24 * 60 * 60;
+pub(crate) const EXPIRY_SECS: u64 = 24 * 60 * 60;
 
 pub(crate) struct ApnsConfig {
     key: SigningKey,
@@ -110,7 +110,7 @@ impl Apns {
         Ok(token)
     }
 
-    async fn deliver(&self, target: &PushTarget) -> Result<(), PushError> {
+    async fn deliver(&self, target: &PushTarget, ticket: &str) -> Result<(), PushError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| PushError::Failed("clock is before 1970".into()))?
@@ -127,9 +127,7 @@ impl Apns {
             .header("apns-push-type", "alert")
             .header("apns-priority", "10")
             .header("apns-expiration", (now + EXPIRY_SECS).to_string())
-            // A newer alert replaces the one already on the phone.
-            .header("apns-collapse-id", "messages")
-            .json(&alert_payload())
+            .json(&alert_payload(ticket))
             .send()
             .await
             // The URL holds the phone's token, which must stay out of the logs.
@@ -153,18 +151,28 @@ impl Apns {
 }
 
 impl PushSender for Apns {
-    fn send<'a>(&'a self, target: &'a PushTarget) -> BoxFuture<'a, Result<(), PushError>> {
-        Box::pin(self.deliver(target))
+    fn send<'a>(
+        &'a self,
+        target: &'a PushTarget,
+        ticket: &'a str,
+    ) -> BoxFuture<'a, Result<(), PushError>> {
+        Box::pin(self.deliver(target, ticket))
     }
 }
 
-/// The same for everyone: it must not reveal anything about the message.
-fn alert_payload() -> Value {
+/// Generic fallback text plus an opaque ticket so Apple never sees any workspace, channel, sender,
+/// or message ID, while the iPhone's notification extension can fetch encrypted envelopes locally.
+fn alert_payload(ticket: &str) -> Value {
     json!({
         "aps": {
             "alert": { "title": "rdio", "body": "You have new messages." },
             "sound": "default",
             "thread-id": "messages",
+            "mutable-content": 1,
+        },
+        "rdio": {
+            "v": 1,
+            "ticket": ticket,
         }
     })
 }
@@ -246,14 +254,18 @@ mod tests {
     #[tokio::test]
     async fn sends_a_signed_alert_that_reveals_nothing() {
         let (apns, received, key) = client().await;
-        assert_eq!(apns.send(&phone("abc")).await, Ok(()));
+        let ticket = "0123456789abcdef0123456789abcdef0123456789a";
+        assert_eq!(apns.send(&phone("abc"), ticket).await, Ok(()));
 
         let received = received.lock().unwrap();
         let (token, headers, body) = &received[0];
         assert_eq!(token, "abc");
         assert_eq!(headers["apns-topic"], "sh.rdio.ios");
         assert_eq!(headers["apns-push-type"], "alert");
-        assert_eq!(*body, alert_payload());
+        assert!(!headers.contains_key("apns-collapse-id"));
+        assert_eq!(*body, alert_payload(ticket));
+        assert_eq!(body["aps"]["mutable-content"], 1);
+        assert_eq!(body["rdio"], json!({ "v": 1, "ticket": ticket }));
 
         let jwt = headers["authorization"].to_str().unwrap();
         let (unsigned, signature) = jwt
@@ -273,11 +285,14 @@ mod tests {
     async fn tells_dead_phones_from_temporary_failures() {
         let (apns, _, _) = client().await;
         assert_eq!(
-            apns.send(&phone("gone")).await,
+            apns.send(&phone("gone"), "t").await,
             Err(PushError::Unregistered)
         );
-        assert_eq!(apns.send(&phone("bad")).await, Err(PushError::Unregistered));
-        let busy = apns.send(&phone("busy")).await;
+        assert_eq!(
+            apns.send(&phone("bad"), "t").await,
+            Err(PushError::Unregistered)
+        );
+        let busy = apns.send(&phone("busy"), "t").await;
         assert!(matches!(busy, Err(PushError::Failed(reason)) if reason.contains("TooMany")));
     }
 
@@ -285,7 +300,7 @@ mod tests {
     async fn errors_never_contain_the_phones_token() {
         let (apns, _, _) = client().await;
         let unreachable = PushTarget::from_row("secret".into(), "production");
-        let error = apns.send(&unreachable).await;
+        let error = apns.send(&unreachable, "secret-ticket").await;
         assert!(matches!(error, Err(PushError::Failed(reason)) if !reason.contains("secret")));
     }
 

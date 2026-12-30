@@ -1,8 +1,8 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use rdio_relay::{
-    build_router_behind, metrics_router, AppState, ClientIpSource, MetricsToken, PushNotifier,
-    RelayDb, SocialSignIn, WorkspaceHub,
+    build_router_behind, metrics_router, AppState, Billing, ClientIpSource, FileStore,
+    MetricsToken, PushNotifier, RelayDb, SocialSignIn, StripeSettings, WorkspaceHub,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -34,48 +34,22 @@ async fn main() -> anyhow::Result<()> {
         open_local_sqlite()?
     };
 
+    let files = FileStore::from_env().map_err(anyhow::Error::msg)?;
+    info!(in_bucket = files.is_some(), "encrypted files");
+    let db = match files {
+        Some(files) => db.with_files_in(files),
+        None => db,
+    };
     let backend = db.backend_name();
 
-    // Periodic TTL sweep for ephemeral blind mailbox cleanup
-    let sweep_db = db.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match sweep_db.purge_expired().await {
-                Ok((0, 0)) => {}
-                Ok((envs, blobs)) => info!(
-                    purged_envelopes = envs,
-                    purged_blobs = blobs,
-                    "TTL sweep purged expired ciphertext"
-                ),
-                // Expired files keep using their workspace's storage until this works again.
-                Err(e) => warn!(error = %e, "TTL sweep failed"),
-            }
-            if let Err(e) = sweep_db.purge_old_deletions().await {
-                warn!(error = %e, "deletion sweep failed");
-            }
-            // After the messages, whose senders' keys may no longer be needed.
-            if let Err(e) = sweep_db.purge_former_devices().await {
-                warn!(error = %e, "former device sweep failed");
-            }
-            if let Err(e) = sweep_db.purge_expired_pairing_requests().await {
-                warn!(error = %e, "pairing request sweep failed");
-            }
-            if let Err(e) = sweep_db
-                .add_up_activity(rdio_protocol::Timestamp::now())
-                .await
-            {
-                warn!(error = %e, "adding up daily activity failed");
-            }
-            match sweep_db.purge_expired_sessions().await {
-                Ok(0) => {}
-                Ok(purged_sessions) => info!(purged_sessions, "purged expired sessions"),
-                Err(e) => warn!(error = %e, "session sweep failed"),
-            }
-        }
-    });
+    let billing = StripeSettings::from_env()
+        .map_err(anyhow::Error::msg)?
+        .map(Billing::new)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    info!(on = billing.is_some(), "paid plans");
+
+    tokio::spawn(sweep(db.clone(), billing.clone()));
 
     let mut hub = WorkspaceHub::default();
     if let Some(push) = PushNotifier::from_env(&db).map_err(anyhow::Error::msg)? {
@@ -91,7 +65,10 @@ async fn main() -> anyhow::Result<()> {
         .map(|token| metrics_router(db.clone(), token));
     info!(on = metrics.is_some(), "daily totals for the admin portal");
     let state = AppState { db, hub, social };
-    let app = build_router_behind(state, client_ip_source()).merge(metrics.unwrap_or_default());
+    let billing = billing.map(|billing| billing.router(state.clone()));
+    let app = build_router_behind(state, client_ip_source())
+        .merge(metrics.unwrap_or_default())
+        .merge(billing.unwrap_or_default());
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     info!(
@@ -105,6 +82,55 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Every ten minutes, removes what the relay should no longer have.
+async fn sweep(db: RelayDb, billing: Option<Billing>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        match db.purge_expired().await {
+            Ok((0, 0)) => {}
+            Ok((envs, blobs)) => info!(
+                purged_envelopes = envs,
+                purged_blobs = blobs,
+                "TTL sweep purged expired ciphertext"
+            ),
+            // Expired files keep using their workspace's storage until this works again.
+            Err(e) => warn!(error = %e, "TTL sweep failed"),
+        }
+        // After expired files have left the database.
+        if let Err(e) = db.purge_stored_files().await {
+            warn!(error = %e, "stored file sweep failed");
+        }
+        if let Err(e) = db.purge_old_deletions().await {
+            warn!(error = %e, "deletion sweep failed");
+        }
+        // After the messages, whose senders' keys may no longer be needed.
+        if let Err(e) = db.purge_former_devices().await {
+            warn!(error = %e, "former device sweep failed");
+        }
+        if let Err(e) = db.purge_expired_pairing_requests().await {
+            warn!(error = %e, "pairing request sweep failed");
+        }
+        if let Err(e) = db.add_up_activity(rdio_protocol::Timestamp::now()).await {
+            warn!(error = %e, "adding up daily activity failed");
+        }
+        match db.purge_expired_sessions().await {
+            Ok(0) => {}
+            Ok(purged_sessions) => info!(purged_sessions, "purged expired sessions"),
+            Err(e) => warn!(error = %e, "session sweep failed"),
+        }
+        if let Err(e) = db.purge_expired_push_tickets().await {
+            warn!(error = %e, "push ticket sweep failed");
+        }
+        if let Some(billing) = &billing {
+            if let Err(e) = billing.stop_abandoned(&db).await {
+                warn!(error = %e, "ending payments of deleted workspaces failed");
+            }
+        }
+    }
 }
 
 /// Heroku (which sets `DYNO`) routes every request through its own proxy. Other proxied hosts must

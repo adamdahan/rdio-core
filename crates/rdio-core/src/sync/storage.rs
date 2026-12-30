@@ -92,6 +92,7 @@ pub(super) fn is_definite_refusal(error: &SyncError) -> bool {
         error,
         SyncError::MessageDeleted
             | SyncError::KeyReplaced
+            | SyncError::MessagesFull
             | SyncError::RelayStatus {
                 status: 400 | 401 | 403 | 404 | 413 | 415 | 422,
                 ..

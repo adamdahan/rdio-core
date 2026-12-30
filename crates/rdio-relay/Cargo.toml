@@ -26,6 +26,8 @@ base64.workspace = true
 ed25519-dalek.workspace = true
 time.workspace = true
 futures-util.workspace = true
+# Checks that a message is from Stripe.
+hmac = "0.12"
 p256.workspace = true
 rand_core.workspace = true
 rdio-protocol.workspace = true
@@ -40,6 +42,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+rusty-s3 = "0.12"
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http2"] }

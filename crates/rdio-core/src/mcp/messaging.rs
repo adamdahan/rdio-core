@@ -579,7 +579,6 @@ struct ApprovalRequestSpec<'a> {
     task_id: Option<String>,
     scope_key: Option<String>,
     head_sha: Option<String>,
-    required_owner_tier: Option<String>,
 }
 
 impl ApprovalRequestSpec<'_> {
@@ -599,9 +598,6 @@ impl ApprovalRequestSpec<'_> {
         payload.approval_scope_key.clone_from(&self.scope_key);
         payload.approval_head_sha.clone_from(&self.head_sha);
         payload.supersedes_message_id = supersedes_message_id;
-        payload
-            .required_owner_tier
-            .clone_from(&self.required_owner_tier);
         payload
     }
 }
@@ -653,8 +649,7 @@ fn resolve_approval_slot(
     let same_req = open.payload.author.trim() == spec.author
         && open.payload.command.as_deref().map(str::trim) == Some(spec.command)
         && open.payload.body.trim() == spec.reason.trim()
-        && open.payload.approval_head_sha == spec.head_sha
-        && open.payload.required_owner_tier == spec.required_owner_tier;
+        && open.payload.approval_head_sha == spec.head_sha;
     if same_req {
         ApprovalSlotResolution::Reuse(Box::new(open))
     } else {
@@ -710,8 +705,6 @@ pub(crate) async fn tool_request_approval(ctx: &ToolContext<'_>, args: &Value) -
         scope_key: opt_str("scope_key").or_else(|| task_id.clone()),
         task_id,
         head_sha: opt_str("head_sha"),
-        required_owner_tier: opt_str("required_owner_tier")
-            .filter(|s| matches!(s.as_str(), "any_owner" | "pinned_mac_only")),
     };
 
     // Subscribe BEFORE checking/publishing so an instant Touch ID / Face ID approval or
@@ -761,7 +754,6 @@ pub(crate) async fn tool_request_approval(ctx: &ToolContext<'_>, args: &Value) -
         &req_msg.message_id,
         &expected_req_hash,
         spec.scope_key.as_deref(),
-        spec.required_owner_tier.as_deref(),
         Duration::from_secs(timeout_secs),
     )
     .await
@@ -825,7 +817,7 @@ fn superseding_notice(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_approval_decision(
+pub(crate) async fn wait_for_approval_decision(
     engine: &RdioEngine,
     rx: &mut broadcast::Receiver<DecryptedMessage>,
     channel: &str,
@@ -833,7 +825,6 @@ async fn wait_for_approval_decision(
     expected_req_message_id: &str,
     expected_req_hash: &str,
     scope_key: Option<&str>,
-    required_owner_tier: Option<&str>,
     timeout: Duration,
 ) -> Value {
     let timeout_secs = timeout.as_secs();
@@ -888,11 +879,6 @@ async fn wait_for_approval_decision(
                 else {
                     continue;
                 };
-                if required_owner_tier == Some("pinned_mac_only") && endorser_fingerprint.is_some()
-                {
-                    // Caller explicitly demanded a directly pinned Mac Touch ID key; keep waiting.
-                    continue;
-                }
                 let Some(verdict) = parse_approval_verdict(&msg.payload.body) else {
                     continue;
                 };
@@ -1502,7 +1488,6 @@ mod tests {
             "req-new",
             &req_hash,
             None,
-            None,
             Duration::from_millis(60),
         )
         .await;
@@ -1549,7 +1534,6 @@ mod tests {
             "deploy",
             "req-live",
             &req_hash,
-            None,
             None,
             Duration::from_millis(200),
         )
@@ -2786,7 +2770,6 @@ mod tests {
             &req1.message_id,
             &req1_hash,
             Some("pr:3"),
-            None,
             Duration::from_millis(200),
         )
         .await;

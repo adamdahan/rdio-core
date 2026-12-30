@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use rdio_protocol::Timestamp;
 use rdio_protocol::{
@@ -12,21 +12,29 @@ use rdio_protocol::{
 use crate::{
     account_deletion::{AccountOwner, DeletedAccount},
     activity::{last_settled_day, Day, Period},
+    billing::{Subscription, KEEP_FILES_SECS},
     channel_keys::{SaveChannelKeyError, SaveChannelKeyGrantError},
     db_pg::PgDb,
     db_sqlite::SqliteDb,
     device_ownership::{ReceiptError, RegisterDeviceError},
     device_removal::{DeviceRemoval, RemovalError},
+    file_store::FileStore,
     owner_keys::EndorseOwnerKeyOutcome,
     pairing::{ApprovePairingError, PairingAnswer, PairingCutoffs},
     publish::PublishError,
     push::{NewMessage, PushTarget},
     session::SessionCutoffs,
-    storage::{SaveBlobError, Storage, Transfer},
+    storage::{
+        CreateWorkspaceError, MessageRoom, NewFile, Room, SaveBlobError, SavedFile, Storage,
+        Transfer,
+    },
 };
 
 /// A device that stays offline longer than this keeps what was deleted meanwhile.
 const DELETIONS_KEPT_FOR: time::Duration = time::Duration::days(30);
+
+/// No upload takes longer. A file in the bucket without a row may belong to one until then.
+const UPLOAD_TIME: time::Duration = time::Duration::hours(1);
 
 /// Counting a message must not hold up its sender for longer than this.
 const COUNTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -36,6 +44,9 @@ const COUNTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 #[derive(Clone)]
 pub struct RelayDb {
     backend: DbBackend,
+    /// Where files go, if not into the database.
+    files: Option<FileStore>,
+    message_room: MessageRoom,
 }
 
 #[derive(Clone)]
@@ -73,17 +84,36 @@ impl MemberScope {
     }
 }
 
+/// Returned when a push notification ticket is recorded right before APNs delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IssuedPushTicket {
+    pub(crate) session_token_hash: String,
+    pub(crate) up_to_seq_id: i64,
+}
+
 impl RelayDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         Ok(Self {
             backend: DbBackend::Sqlite(SqliteDb::open(path)?),
+            files: None,
+            message_room: MessageRoom::default(),
         })
     }
 
     pub async fn connect_postgres(database_url: &str) -> Result<Self, String> {
         Ok(Self {
             backend: DbBackend::Postgres(PgDb::connect(database_url).await?),
+            files: None,
+            message_room: MessageRoom::default(),
         })
+    }
+
+    /// Puts new files into a bucket. Those that are already in the database stay there until they
+    /// expire. The bucket must belong to this relay alone: see [`Self::purge_stored_files`].
+    #[must_use]
+    pub fn with_files_in(mut self, files: FileStore) -> Self {
+        self.files = Some(files);
+        self
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -342,6 +372,78 @@ impl RelayDb {
         }
     }
 
+    /// Persists a hashed push ticket for `push_token` covering envelopes after its last alert.
+    pub(crate) async fn issue_push_ticket(
+        &self,
+        push_token: &str,
+        ticket_hash: &str,
+        expires_at: i64,
+    ) -> Result<Option<IssuedPushTicket>, String> {
+        let now = Timestamp::now();
+        let cutoffs = SessionCutoffs::at(now);
+        match &self.backend {
+            DbBackend::Sqlite(db) => {
+                db.issue_push_ticket(push_token, ticket_hash, now, expires_at, &cutoffs)
+            }
+            DbBackend::Postgres(db) => {
+                db.issue_push_ticket(push_token, ticket_hash, now, expires_at, &cutoffs)
+                    .await
+            }
+        }
+    }
+
+    /// Advances the phone's last-alert cursor after Apple accepted the notification.
+    pub(crate) async fn advance_push_alert_cursor(
+        &self,
+        session_token_hash: &str,
+        up_to_seq_id: i64,
+    ) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.advance_push_alert_cursor(session_token_hash, up_to_seq_id),
+            DbBackend::Postgres(db) => {
+                db.advance_push_alert_cursor(session_token_hash, up_to_seq_id)
+                    .await
+            }
+        }
+    }
+
+    /// Removes a single unused push ticket (for instance after a temporary APNs failure).
+    pub(crate) async fn delete_push_ticket(&self, ticket_hash: &str) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.delete_push_ticket(ticket_hash),
+            DbBackend::Postgres(db) => db.delete_push_ticket(ticket_hash).await,
+        }
+    }
+
+    /// Returns the newest encrypted envelopes that arrived since the phone's previous alert,
+    /// filtered to what its account is still authorized to read right now. Returns `None` if the
+    /// ticket is unknown, expired, unsubscribed, or belongs to a removed device/session.
+    pub(crate) async fn push_ticket_envelopes(
+        &self,
+        ticket_hash: &str,
+    ) -> Result<Option<Vec<WireEnvelope>>, String> {
+        let now = Timestamp::now();
+        let cutoffs = SessionCutoffs::at(now);
+        match &self.backend {
+            DbBackend::Sqlite(db) => {
+                db.push_ticket_envelopes(ticket_hash, now.timestamp(), &cutoffs)
+            }
+            DbBackend::Postgres(db) => {
+                db.push_ticket_envelopes(ticket_hash, now.timestamp(), &cutoffs)
+                    .await
+            }
+        }
+    }
+
+    /// Deletes expired push tickets, returning how many were removed.
+    pub async fn purge_expired_push_tickets(&self) -> Result<u64, String> {
+        let now = Timestamp::now().timestamp();
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.purge_expired_push_tickets(now),
+            DbBackend::Postgres(db) => db.purge_expired_push_tickets(now).await,
+        }
+    }
+
     /// Deletes sessions that have been idle too long, returning how many were removed.
     pub async fn purge_expired_sessions(&self) -> Result<u64, String> {
         let cutoffs = SessionCutoffs::at(Timestamp::now());
@@ -355,7 +457,7 @@ impl RelayDb {
         &self,
         account_id: &str,
         name: &str,
-    ) -> Result<WorkspaceSummary, String> {
+    ) -> Result<WorkspaceSummary, CreateWorkspaceError> {
         match &self.backend {
             DbBackend::Sqlite(db) => db.create_workspace(account_id, name),
             DbBackend::Postgres(db) => db.create_workspace(account_id, name).await,
@@ -709,12 +811,44 @@ impl RelayDb {
         req: &PublishEnvelopeRequest,
         account_id: &str,
     ) -> Result<WireEnvelope, PublishError> {
+        let is_full = !self.take_message_room(req).await?;
+        // A message that is stored already gets the usual answer, so that the sender stops trying.
+        if is_full && !self.has_message(&req.workspace_id, &req.message_id).await? {
+            return Err(PublishError::Full);
+        }
         let stored = match &self.backend {
             DbBackend::Sqlite(db) => db.insert_envelope(req, account_id),
             DbBackend::Postgres(db) => db.insert_envelope(req, account_id).await,
         }?;
         self.count_message(&stored, account_id).await;
         Ok(stored)
+    }
+
+    async fn take_message_room(&self, req: &PublishEnvelopeRequest) -> Result<bool, String> {
+        let (workspace_id, size) = (&req.workspace_id, req.ciphertext_b64.len());
+        let mut room = self.message_room.take(workspace_id, size);
+        if room == Room::Unknown {
+            let used = match &self.backend {
+                DbBackend::Sqlite(db) => db.message_bytes(workspace_id)?,
+                DbBackend::Postgres(db) => db.message_bytes(workspace_id).await?,
+            };
+            let files = self.storage(workspace_id).await?;
+            self.message_room.measured(workspace_id, used, files);
+            room = self.message_room.take(workspace_id, size);
+        }
+        Ok(room != Room::Full)
+    }
+
+    async fn has_message(&self, workspace_id: &str, message_id: &str) -> Result<bool, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.has_message(workspace_id, message_id),
+            DbBackend::Postgres(db) => db.has_message(workspace_id, message_id).await,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measure_messages_again(&self) {
+        self.message_room.forget();
     }
 
     /// The message is stored already, so it goes through even if counting it fails or takes long.
@@ -760,13 +894,35 @@ impl RelayDb {
         account_id: &str,
         ciphertext: &[u8],
     ) -> Result<String, SaveBlobError> {
+        let Some(files) = &self.files else {
+            let file = NewFile::Here(ciphertext);
+            return self.add_blob(workspace_id, account_id, file).await;
+        };
+        // First the row, which takes up the space, so that uploads at the same time cannot
+        // exceed the limit together. Nobody knows the ID before this returns.
+        let file = NewFile::InStore(ciphertext.len());
+        let blob_id = self.add_blob(workspace_id, account_id, file).await?;
+        if let Err(error) = files.put(&blob_id, ciphertext).await {
+            tracing::warn!(%error, "storing a file failed");
+            let ids = std::slice::from_ref(&blob_id);
+            self.delete_blobs(workspace_id, ids, None).await?;
+            return Err(SaveBlobError::Database(error));
+        }
+        Ok(blob_id)
+    }
+
+    async fn add_blob(
+        &self,
+        workspace_id: &str,
+        account_id: &str,
+        file: NewFile<'_>,
+    ) -> Result<String, SaveBlobError> {
         match &self.backend {
-            DbBackend::Sqlite(db) => db.save_blob(workspace_id, account_id, ciphertext),
-            DbBackend::Postgres(db) => db.save_blob(workspace_id, account_id, ciphertext).await,
+            DbBackend::Sqlite(db) => db.save_blob(workspace_id, account_id, file),
+            DbBackend::Postgres(db) => db.save_blob(workspace_id, account_id, file).await,
         }
     }
 
-    /// Deletes files, or with `uploaded_by` only those that this account uploaded. Returns how many.
     pub(crate) async fn delete_blobs(
         &self,
         workspace_id: &str,
@@ -810,6 +966,75 @@ impl RelayDb {
         }
     }
 
+    pub(crate) async fn workspace_owner(&self, workspace: &str) -> Result<Option<String>, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.workspace_owner(workspace),
+            DbBackend::Postgres(db) => db.workspace_owner(workspace).await,
+        }
+    }
+
+    pub(crate) async fn stripe_customer(&self, workspace: &str) -> Result<Option<String>, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.stripe_customer(workspace),
+            DbBackend::Postgres(db) => db.stripe_customer(workspace).await,
+        }
+    }
+
+    pub(crate) async fn add_stripe_customer(
+        &self,
+        workspace: &str,
+        customer: &str,
+    ) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.add_stripe_customer(workspace, customer),
+            DbBackend::Postgres(db) => db.add_stripe_customer(workspace, customer).await,
+        }
+    }
+
+    pub(crate) async fn is_stripe_customer(&self, customer: &str) -> Result<bool, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.is_stripe_customer(customer),
+            DbBackend::Postgres(db) => db.is_stripe_customer(customer).await,
+        }
+    }
+
+    pub(crate) async fn subscription(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<Subscription>, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.subscription(workspace),
+            DbBackend::Postgres(db) => db.subscription(workspace).await,
+        }
+    }
+
+    pub(crate) async fn save_subscription(
+        &self,
+        customer: &str,
+        found: Option<&Subscription>,
+    ) -> Result<(), String> {
+        let kept_until = Timestamp::now().timestamp() + KEEP_FILES_SECS;
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.save_subscription(customer, found, kept_until),
+            DbBackend::Postgres(db) => db.save_subscription(customer, found, kept_until).await,
+        }
+    }
+
+    /// Customers whose workspace is gone.
+    pub(crate) async fn abandoned_customers(&self) -> Result<Vec<String>, String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.abandoned_customers(),
+            DbBackend::Postgres(db) => db.abandoned_customers().await,
+        }
+    }
+
+    pub(crate) async fn forget_customer(&self, customer: &str) -> Result<(), String> {
+        match &self.backend {
+            DbBackend::Sqlite(db) => db.forget_customer(customer),
+            DbBackend::Postgres(db) => db.forget_customer(customer).await,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_storage_limit(
         &self,
@@ -839,9 +1064,63 @@ impl RelayDb {
         workspace_id: &str,
         blob_id: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        match &self.backend {
-            DbBackend::Sqlite(db) => db.get_blob(workspace_id, blob_id),
-            DbBackend::Postgres(db) => db.get_blob(workspace_id, blob_id).await,
+        let found = match &self.backend {
+            DbBackend::Sqlite(db) => db.get_blob(workspace_id, blob_id)?,
+            DbBackend::Postgres(db) => db.get_blob(workspace_id, blob_id).await?,
+        };
+        match (found, &self.files) {
+            (None, _) => Ok(None),
+            (Some(SavedFile::Here(ciphertext)), _) => Ok(Some(ciphertext)),
+            (Some(SavedFile::InStore), Some(files)) => files.get(blob_id).await,
+            (Some(SavedFile::InStore), None) => {
+                Err("the file is in a bucket, but none is set up".to_owned())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_bucket(&self) -> Self {
+        Self {
+            files: None,
+            ..self.clone()
+        }
+    }
+
+    /// Deletes files from the bucket that the database no longer knows. That covers everything
+    /// that takes files away: people, expiry, and deleted workspaces and accounts.
+    pub async fn purge_stored_files(&self) -> Result<u64, String> {
+        self.purge_files_stored_before(Timestamp::now() - UPLOAD_TIME)
+            .await
+    }
+
+    pub(crate) async fn purge_files_stored_before(&self, latest: Timestamp) -> Result<u64, String> {
+        let Some(files) = &self.files else {
+            return Ok(0);
+        };
+        let (mut deleted, mut start) = (0, None);
+        loop {
+            let listing = files.list(start.as_deref()).await?;
+            // The ID says when the upload began.
+            let is_old = |id: &uuid::Uuid| {
+                id.get_timestamp().is_some_and(|began| {
+                    i64::try_from(began.to_unix().0).is_ok_and(|began| began < latest.timestamp())
+                })
+            };
+            let old = listing.blob_ids.iter().filter(|id| is_old(id));
+            let old: Vec<String> = old.map(uuid::Uuid::to_string).collect();
+            let known = match &self.backend {
+                _ if old.is_empty() => HashSet::new(),
+                DbBackend::Sqlite(db) => db.known_blobs(&old)?,
+                DbBackend::Postgres(db) => db.known_blobs(&old).await?,
+            };
+            for id in old.iter().filter(|id| !known.contains(*id)) {
+                files.delete(id).await?;
+                deleted += 1;
+            }
+            match listing.next {
+                Some(next) => start = Some(next),
+                None => return Ok(deleted),
+            }
         }
     }
 
